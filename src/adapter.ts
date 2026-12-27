@@ -38,6 +38,16 @@ export interface GameAdapter<S, I, V, E> {
   deadline?(state: S): number | null
   /** The state after that time passes; runs through the same broadcast path as an intent. */
   expire?(state: S, now: number, rng: Rng): { state: S; events: E[] }
+  /**
+   * Supply this to stop the game's clock while nobody is connected: it returns
+   * the state with a fresh deadline for the first player back. Without it the
+   * deadline runs on.
+   */
+  resume?(state: S, now: number): S
+  /** Someone pressed Leave during play. A lost connection is not this: that player may be back in a second. */
+  left?(state: S, seat: number, now: number, rng: Rng): { state: S; events: E[] }
+  /** Someone who had left, or only lost their connection, is back in their seat. */
+  returned?(state: S, seat: number): S
   view(state: S, seat: number): V
   events(before: S, intent: I & { player: number }, after: S): E[]
   redactEvent(event: E, seat: number): E
@@ -50,6 +60,8 @@ export interface GameAdapter<S, I, V, E> {
     memory: unknown,
   ): { intent: (I & { player: number }) | null; memory: unknown }
   driveDelayMs(kind: DriveKind): number
+  /** How long a dropped player keeps their turn before the pilot takes it. Default 15s. */
+  pilotGraceMs?: number
   /** Bot trade offers: is one open, and has every other seat answered? */
   offerWindow(state: S): { open: boolean; everyoneAnswered: boolean }
   offerWindowMs: number

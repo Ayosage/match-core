@@ -1,5 +1,5 @@
 import { DurableObject } from 'cloudflare:workers';
-import { LobbyPayload } from './envelope.js';
+import { LobbyPayload, ServerEnvelope } from './envelope.js';
 import { ZodType } from 'zod';
 
 interface Rng {
@@ -47,6 +47,19 @@ interface GameAdapter<S, I, V, E> {
         state: S;
         events: E[];
     };
+    /**
+     * Supply this to stop the game's clock while nobody is connected: it returns
+     * the state with a fresh deadline for the first player back. Without it the
+     * deadline runs on.
+     */
+    resume?(state: S, now: number): S;
+    /** Someone pressed Leave during play. A lost connection is not this: that player may be back in a second. */
+    left?(state: S, seat: number, now: number, rng: Rng): {
+        state: S;
+        events: E[];
+    };
+    /** Someone who had left, or only lost their connection, is back in their seat. */
+    returned?(state: S, seat: number): S;
     view(state: S, seat: number): V;
     events(before: S, intent: I & {
         player: number;
@@ -60,6 +73,8 @@ interface GameAdapter<S, I, V, E> {
         memory: unknown;
     };
     driveDelayMs(kind: DriveKind): number;
+    /** How long a dropped player keeps their turn before the pilot takes it. Default 15s. */
+    pilotGraceMs?: number;
     /** Bot trade offers: is one open, and has every other seat answered? */
     offerWindow(state: S): {
         open: boolean;
@@ -75,7 +90,7 @@ interface GameAdapter<S, I, V, E> {
     currentSeat(state: S): number;
 }
 
-declare const TIMER_KEYS: readonly ["pilot", "offer", "abandon", "expiry", "webhook", "game"];
+declare const TIMER_KEYS: readonly ["pilot", "offer", "abandon", "expiry", "webhook", "game", "hold", "hello"];
 type TimerKey = (typeof TIMER_KEYS)[number];
 /** Epoch ms per timer, null when unarmed. Persisted; the single DO alarm is set to the earliest. */
 type Deadlines = Record<TimerKey, number | null>;
@@ -126,12 +141,17 @@ interface MatchObjectApi<S> {
     lobby(): LobbyPayload | null;
     fetch(request: Request): Promise<Response>;
     webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer): Promise<void>;
-    webSocketClose(ws: WebSocket): Promise<void>;
+    webSocketClose(ws: WebSocket, code?: number): Promise<void>;
     webSocketError(ws: WebSocket): Promise<void>;
     alarm(): Promise<void>;
+    /** A seated player's Start and table changes, after the size and flood limits: override these to add a house rule. */
+    handleStart(seat: number): void;
+    handleConfigure(seat: number, players: number, bots: number): void;
+    sendToSeat(seat: number, msg: ServerEnvelope): void;
     deadlinesForTest(): Deadlines | null;
     stateForTest(): S | null;
     loadStateForTest(state: S): void;
+    rollForTest(): number | null;
 }
 type MatchObjectClass<S> = new (ctx: DurableObjectState, env: MatchEnv) => MatchObjectApi<S> & DurableObject<MatchEnv>;
 declare function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>): MatchObjectClass<S>;

@@ -47,6 +47,9 @@ export async function matchFetch(request: Request, env: MatchEnv, options: Match
 
   const creating = request.method === 'POST' && (url.pathname === '/matches' || url.pathname === '/matches/open')
   if (creating) {
+    // the token first: nobody else gets their body read
+    if (url.pathname === '/matches' && (!env.LAUNCH_TOKEN || request.headers.get('authorization') !== `Bearer ${env.LAUNCH_TOKEN}`))
+      return cors(env, json({ error: 'bad token' }, 401))
     let body: unknown = null
     try {
       body = await request.json()

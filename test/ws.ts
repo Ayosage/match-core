@@ -25,7 +25,7 @@ export class Seat {
   private waiters: Waiter[] = []
   closed = false
 
-  static async open(code: string, hello: Record<string, unknown> = {}): Promise<Seat> {
+  static async open(code: string, hello: Record<string, unknown> | null = {}): Promise<Seat> {
     const s = new Seat()
     const res = await SELF.fetch(`https://x/matches/${code}/ws`, { headers: { Upgrade: 'websocket' } })
     if (!res.webSocket) throw new Error(`no websocket: ${res.status} ${await res.text()}`)
@@ -44,7 +44,7 @@ export class Seat {
     s.ws.addEventListener('close', () => {
       s.closed = true
     })
-    s.send({ t: 'hello', ...hello })
+    if (hello) s.send({ t: 'hello', ...hello })
     return s
   }
 
@@ -86,6 +86,15 @@ export class Seat {
 
   close(): void {
     this.ws.close(1000, 'bye')
+  }
+
+  /** What a refresh, a closed tab or a sleeping phone looks like: not a deliberate leave. */
+  drop(): void {
+    this.ws.close(1001, 'going away')
+  }
+
+  sendRaw(raw: string): void {
+    this.ws.send(raw)
   }
 }
 

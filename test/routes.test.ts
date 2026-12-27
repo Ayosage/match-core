@@ -64,7 +64,7 @@ describe('routes', () => {
     expect(body.joinUrl).toBe(`http://localhost:5173/?join=${body.code}`)
     const stub = env.MATCH.getByName(body.code)
     expect(await stub.lobby()).toMatchObject({ phase: 'waiting', targetPlayers: 2, botCount: 1 })
-    expect((await stub.deadlinesForTest())!.expiry).toBeNull()
+    expect((await stub.deadlinesForTest())!.expiry).not.toBeNull()
     expect((await SELF.fetch('https://x/matches/open', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ players: 1 }) })).status).toBe(422)
   })
 
@@ -82,5 +82,9 @@ describe('routes', () => {
   it('anything else is a 404', async () => {
     expect((await SELF.fetch('https://x/nope')).status).toBe(404)
     expect((await SELF.fetch('https://x/matches', { method: 'GET' })).status).toBe(404)
+  })
+  it('refuses a launch without the token before reading its body', async () => {
+    const res = await SELF.fetch('https://x/matches', { method: 'POST', body: 'not json' })
+    expect(res.status).toBe(401)
   })
 })
