@@ -1,7 +1,7 @@
 import { DurableObject } from 'cloudflare:workers'
 import { clientEnvelopeSchema, type LobbyPayload, type ServerEnvelope } from './envelope'
-import { isRuleError, type DriveKind, type GameAdapter } from './adapter'
-import { intentRng } from './rng'
+import { isRuleError, type DriveKind, type GameAdapter, type Rng } from './adapter'
+import { intentRng, secureRng } from './rng'
 import { NO_DEADLINES, dueKeys, earliest, type Deadlines } from './timers'
 
 export interface CreateOptions {
@@ -36,12 +36,17 @@ export interface MatchObjectApi<S> {
   lobby(): LobbyPayload | null
   fetch(request: Request): Promise<Response>
   webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer): Promise<void>
-  webSocketClose(ws: WebSocket): Promise<void>
+  webSocketClose(ws: WebSocket, code?: number): Promise<void>
   webSocketError(ws: WebSocket): Promise<void>
   alarm(): Promise<void>
+  /** A seated player's Start and table changes, after the size and flood limits: override these to add a house rule. */
+  handleStart(seat: number): void
+  handleConfigure(seat: number, players: number, bots: number): void
+  sendToSeat(seat: number, msg: ServerEnvelope): void
   deadlinesForTest(): Deadlines | null
   stateForTest(): S | null
   loadStateForTest(state: S): void
+  rollForTest(): number | null
 }
 
 export type MatchObjectClass<S> = new (ctx: DurableObjectState, env: MatchEnv) => MatchObjectApi<S> & DurableObject<MatchEnv>
@@ -75,6 +80,22 @@ interface Attachment {
   seat: number
   token: string
 }
+
+/** A waiting room nobody is in goes away after this. */
+const UNSTARTED_EXPIRE_MS = 30 * 60_000
+/** A waiting seat survives a refresh or a phone switching apps for this long. */
+const SEAT_HOLD_MS = 60_000
+/** The last person lost their connection rather than leaving: the code they shared should still work when they are back. */
+const EMPTIED_EXPIRE_MS = 10 * 60_000
+const PILOT_GRACE_MS = 15_000
+/** A connected socket has this long to say who it is. */
+const HELLO_MS = 15_000
+const MAX_SOCKETS = 64
+/** Every client message is a few hundred bytes at most. */
+const MAX_FRAME = 4096
+/** Per socket: a burst, then a steady rate no human reaches. */
+const BURST = 40
+const REFILL_PER_SECOND = 10
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
@@ -110,6 +131,27 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
       if (this.hasSchema()) return
       this.ctx.storage.sql.exec(SCHEMA)
       this.schema = true
+    }
+
+    /** Message allowance per socket. In memory only: an object that slept had no flood to remember. */
+    private buckets = new WeakMap<WebSocket, { left: number; at: number }>()
+
+    private allow(ws: WebSocket): boolean {
+      const now = Date.now()
+      const b = this.buckets.get(ws) ?? { left: BURST, at: now }
+      const left = Math.min(BURST, b.left + ((now - b.at) / 1000) * REFILL_PER_SECOND) - 1
+      this.buckets.set(ws, { left, at: now })
+      return left >= 0
+    }
+
+    /** Seeded test rooms replay; every other room draws from the platform's secure source. */
+    private rngFor(meta: Meta, seq: number): Rng {
+      return this.metaValue('seeded') === '1' ? intentRng(meta.seed, seq) : secureRng
+    }
+
+    private knobMs(name: string, fallback: number): number {
+      const v = this.knobs()[name]
+      return typeof v === 'number' ? v : fallback
     }
 
     // ---- storage helpers ---------------------------------------------------
@@ -205,6 +247,7 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
         targetPlayers: opts.players,
         botCount: opts.bots,
         seed,
+        seeded: testing && typeof wanted === 'number' ? 1 : 0,
         seq: 0,
         launched: opts.launched ? 1 : 0,
         clientOrigin: opts.clientOrigin,
@@ -217,11 +260,8 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
         hostSeatToken: opts.host?.seatToken ?? null,
         hostDisplayName: opts.host?.displayName ?? null,
       })
-      if (opts.launched) {
-        const expireMs = typeof knobs.launchExpireMs === 'number' ? knobs.launchExpireMs : 30 * 60_000
-        this.setDeadline('expiry', now + expireMs)
-        this.armAlarm()
-      }
+      this.setDeadline('expiry', now + this.knobMs(opts.launched ? 'launchExpireMs' : 'openExpireMs', UNSTARTED_EXPIRE_MS))
+      this.armAlarm()
       return { status: 'created' }
     }
 
@@ -246,10 +286,16 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
     async fetch(request: Request): Promise<Response> {
       if (request.headers.get('Upgrade') !== 'websocket') return new Response('expected websocket', { status: 426 })
       if (this.getMeta() === null) return new Response('no such match', { status: 404 })
+      if (this.ctx.getWebSockets().length >= MAX_SOCKETS) return new Response('too many connections', { status: 429 })
       const pair = new WebSocketPair()
       const [client, server] = Object.values(pair) as [WebSocket, WebSocket]
       // Not yet a seat: hello assigns one and writes the attachment.
       this.ctx.acceptWebSocket(server)
+      server.serializeAttachment({ since: Date.now() })
+      if (this.deadlines().hello === null) {
+        this.setDeadline('hello', Date.now() + this.knobMs('helloMs', HELLO_MS))
+        this.armAlarm()
+      }
       return new Response(null, { status: 101, webSocket: client })
     }
 
@@ -262,7 +308,8 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
     }
 
     attachment(ws: WebSocket): Attachment | null {
-      return (ws.deserializeAttachment() as Attachment | null | undefined) ?? null
+      const a = ws.deserializeAttachment() as Partial<Attachment> | null | undefined
+      return typeof a?.seat === 'number' && typeof a.token === 'string' ? { seat: a.seat, token: a.token } : null
     }
 
     sendToSeat(seat: number, msg: ServerEnvelope): void {
@@ -278,6 +325,8 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
     }
 
     async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer): Promise<void> {
+      if ((typeof raw === 'string' ? raw.length : raw.byteLength) > MAX_FRAME) return this.drop(ws, 1009, 'message too large')
+      if (!this.allow(ws)) return this.drop(ws, 1008, 'too many messages')
       let parsed: unknown
       try {
         parsed = JSON.parse(typeof raw === 'string' ? raw : new TextDecoder().decode(raw))
@@ -299,6 +348,17 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
       }
     }
 
+    /** Close from our side, and settle the seat now: the runtime may not report a close we made. */
+    private drop(ws: WebSocket, code: number, reason: string): Promise<void> | void {
+      if (ws.readyState !== WebSocket.OPEN) return
+      try {
+        ws.close(code, reason)
+      } catch {
+        // already closed
+      }
+      return this.webSocketClose(ws, code)
+    }
+
     handleHello(ws: WebSocket, hello: { token?: string; seatToken?: string; displayName?: string }): void {
       const meta = this.getMeta()
       if (!meta) return this.send(ws, { t: 'error', code: 'NOT_FOUND', message: 'no such match' })
@@ -310,9 +370,13 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
         if (!row) return this.send(ws, { t: 'error', code: 'BAD_TOKEN', message: 'token invalid or expired' })
         return this.seatSocket(ws, row.seat, row.token!, true)
       }
+      this.reconcileSeats()
+      const seats = this.seats()
+      // A personal link names its player, so it brings them back to their seat from any browser, at any point.
+      const own = hello.seatToken ? seats.find((s) => s.kind === 'human' && s.seatToken === hello.seatToken) : undefined
+      if (own) return this.seatSocket(ws, own.seat, own.token!, true)
       if (meta.phase !== 'waiting')
         return this.send(ws, { t: 'error', code: 'NOT_WAITING', message: 'match already started' })
-      const seats = this.seats()
       const humansWanted = meta.targetPlayers - meta.botCount
       if (seats.filter((s) => s.kind === 'human').length >= humansWanted)
         return this.send(ws, { t: 'error', code: 'FULL', message: 'match is full' })
@@ -374,6 +438,13 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
     seatSocket(ws: WebSocket, seat: number, token: string, rejoin: boolean): void {
       ws.serializeAttachment({ seat, token } satisfies Attachment)
       this.ctx.storage.sql.exec('UPDATE seats SET connected = 1 WHERE seat = ?', seat)
+      this.setMeta({ [`droppedAt:${seat}`]: null })
+      // Somebody is here: push the empty-room timer out, but keep one, since a restart can lose a
+      // socket without a close event. fireExpiry looks again (an ended match keeps its own timer).
+      if (this.getMeta()?.phase === 'waiting') {
+        this.setDeadline('expiry', Date.now() + this.knobMs('openExpireMs', UNSTARTED_EXPIRE_MS))
+        this.armAlarm()
+      }
       this.send(ws, { t: 'welcome', seat, token })
       this.broadcastLobby()
       if (rejoin) this.onRejoin(seat)
@@ -405,6 +476,10 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
     startGame(): void {
       const meta = this.getMeta()!
       const humans = this.seats().length
+      // Create first: if the game refuses, nothing has been written and Start can be pressed again.
+      const knobs = this.knobs()
+      const now = Date.now()
+      const state = adapter.create({ ...knobs, playerCount: humans + meta.botCount, seed: meta.seed, now }, this.rngFor(meta, 0))
       for (let i = 0; i < meta.botCount; i++) {
         this.ctx.storage.sql.exec(
           'INSERT INTO seats (seat, kind, token, seatToken, displayName, connected) VALUES (?, ?, NULL, NULL, ?, 1)',
@@ -413,14 +488,13 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
           `Bot ${i + 1}`,
         )
       }
-      // Same as the Colyseus room: an early start plays with the seats that exist, not the target.
-      const playerCount = this.seats().length
-      const knobs = this.knobs()
-      const state = adapter.create({ ...knobs, playerCount, seed: meta.seed, now: Date.now() }, intentRng(meta.seed, 0))
       this.saveState(state, 0)
       this.syncGameDeadline(state)
       this.setMeta({ phase: 'playing' })
+      // whoever is away right now gets the same grace as someone who drops mid-match
+      for (const s of this.seats()) if (s.connected === 0) this.setMeta({ [`droppedAt:${s.seat}`]: now })
       this.setDeadline('expiry', null)
+      this.setDeadline('hold', null)
       this.broadcastLobby()
       this.broadcastViews()
       this.scheduleDriving()
@@ -435,7 +509,13 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
         return this.sendToSeat(seat, { t: 'error', code: 'NOT_WAITING', message: 'The match has already started.' })
       const humans = this.seats().length
       this.setMeta({ botCount: meta.targetPlayers - humans })
-      this.startGame()
+      try {
+        this.startGame()
+      } catch (e) {
+        console.error('could not create the game', e)
+        this.setMeta({ botCount: meta.botCount })
+        this.sendToSeat(seat, { t: 'error', code: 'START_FAILED', message: 'The match could not start. Press Start again.' })
+      }
     }
 
     handleIntent(seat: number, raw: unknown): void {
@@ -453,7 +533,7 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
       const meta = this.getMeta()!
       const state = this.loadState()
       if (!state || meta.phase !== 'playing') return
-      const result = adapter.apply(state, intent, intentRng(meta.seed, meta.seq + 1), Date.now())
+      const result = adapter.apply(state, intent, this.rngFor(meta, meta.seq + 1), Date.now())
       if (isRuleError(result)) {
         if (errorTo !== undefined)
           return this.sendToSeat(errorTo, { t: 'error', code: result.code, message: result.message })
@@ -556,8 +636,17 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
       } else {
         const knobs = this.knobs()
         const override = next.kind === 'bot' ? knobs.botDelayMs : knobs.pilotDelayMs
-        const delay = typeof override === 'number' ? override : adapter.driveDelayMs(next.kind)
-        this.setDeadline('pilot', Date.now() + delay)
+        const now = Date.now()
+        let at = now + (typeof override === 'number' ? override : adapter.driveDelayMs(next.kind))
+        if (next.kind === 'pilot' && typeof override !== 'number') {
+          const droppedAt = Number(this.metaValue(`droppedAt:${next.seat}`) || 0)
+          at = Math.max(at, droppedAt + (adapter.pilotGraceMs ?? PILOT_GRACE_MS))
+        }
+        // A move already on its way keeps its time, or someone else acting over and over would hold it off for good.
+        const pending = this.deadlines().pilot
+        if (pending !== null && this.metaValue('pilotSeat') === String(next.seat)) at = Math.min(at, pending)
+        this.setDeadline('pilot', at)
+        this.setMeta({ pilotSeat: next.seat })
       }
       this.armAlarm()
     }
@@ -570,7 +659,7 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
       // Re-derive: the seat that was pending may have reconnected while the alarm was armed.
       const next = this.nextDrivenSeat(state)
       if (!next) return
-      const { intent, memory } = adapter.drive(state, next.seat, next.kind, intentRng(meta.seed, meta.seq + 1), this.driveMemory(next.seat))
+      const { intent, memory } = adapter.drive(state, next.seat, next.kind, this.rngFor(meta, meta.seq + 1), this.driveMemory(next.seat))
       this.setMemory(next.seat, memory)
       if (intent) this.applyAndBroadcast(intent)
       else this.scheduleDriving()
@@ -579,7 +668,8 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
     /** The game's own deadline, if the adapter has one, as the sixth stored timer. */
     syncGameDeadline(state: S): void {
       if (!adapter.deadline) return
-      const at = adapter.isEnded(state) ? null : adapter.deadline(state)
+      const paused = adapter.resume !== undefined && this.humansConnected() === 0
+      const at = paused || adapter.isEnded(state) ? null : adapter.deadline(state)
       this.setDeadline('game', at)
       this.armAlarm()
     }
@@ -590,7 +680,11 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
       const meta = this.getMeta()
       const state = this.loadState()
       if (!meta || !state || meta.phase !== 'playing' || !adapter.expire) return
-      const { state: next, events } = adapter.expire(state, Date.now(), intentRng(meta.seed, meta.seq + 1))
+      this.advance(meta, adapter.expire(state, Date.now(), this.rngFor(meta, meta.seq + 1)))
+    }
+
+    /** The game moved on without an intent: save, tell everyone, and end the match if that ended it. */
+    advance(meta: Meta, { state: next, events }: { state: S; events: E[] }): void {
       const seq = meta.seq + 1
       this.saveState(next, seq)
       this.broadcastViews(events)
@@ -633,6 +727,9 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
     async alarm(): Promise<void> {
       const now = Date.now()
       for (const key of dueKeys(this.deadlines(), now)) {
+        // an earlier one in this same alarm may have cleared or moved it
+        const at = this.deadlines()[key]
+        if (at === null || at > now) continue
         switch (key) {
           case 'pilot':
             this.firePilot()
@@ -654,7 +751,15 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
           case 'game':
             this.fireGame()
             break
+          case 'hold':
+            this.fireHold()
+            break
+          case 'hello':
+            this.fireHello()
+            break
         }
+        // the room expired just now: anything more would write its tables back
+        if (!this.hasSchema()) return
       }
       this.armAlarm()
     }
@@ -679,48 +784,136 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
       return this.env.TEST_KNOBS === '1' ? this.deadlines() : null
     }
 
+    /** TEST_KNOBS only: the first draw of a fresh rng. */
+    rollForTest(): number | null {
+      const meta = this.getMeta()
+      return this.env.TEST_KNOBS === '1' && meta ? this.rngFor(meta, 0).next() : null
+    }
+
     // ---- leave, rejoin, end --------------------------------------------------
 
-    async webSocketClose(ws: WebSocket): Promise<void> {
-      const att = this.attachment(ws)
-      if (!att) return
+    async webSocketClose(ws: WebSocket, code = 1006): Promise<void> {
+      // Answer the close, or the browser sits in CLOSING and does not start reconnecting.
+      try {
+        ws.close(code >= 3000 || code === 1000 ? code : 1000)
+      } catch {
+        // already closed both ways
+      }
+      const bound = this.attachment(ws)
       const meta = this.getMeta()
-      if (!meta) return
+      if (!bound || !meta) return
+      // by token: seats renumber, and a socket that was already closing may not have heard its new number
+      const row = this.seats().find((s) => s.token === bound.token)
+      if (!row) return
+      const att = { seat: row.seat, token: bound.token }
       // another socket for the same seat (duplicate tab) keeps the seat connected
-      const stillOpen = this.ctx.getWebSockets().some((o) => o !== ws && this.attachment(o)?.seat === att.seat)
+      const stillOpen = this.ctx
+        .getWebSockets()
+        .some((o) => o !== ws && o.readyState === WebSocket.OPEN && this.attachment(o)?.token === att.token)
       if (stillOpen) return
       if (meta.phase === 'waiting') {
-        // Free the seat and renumber so seats stay 0..n-1 (bots are only added at start).
-        const rest = this.seats().filter((r) => r.seat !== att.seat)
-        this.ctx.storage.sql.exec('DELETE FROM seats')
-        rest.forEach((r, i) =>
-          this.ctx.storage.sql.exec(
-            'INSERT INTO seats (seat, kind, token, seatToken, displayName, connected) VALUES (?, ?, ?, ?, ?, ?)',
-            i, r.kind, r.token, r.seatToken, r.displayName, r.connected,
-          ),
-        )
-        for (const o of this.ctx.getWebSockets()) {
-          const a = this.attachment(o)
-          if (a && a.seat > att.seat) o.serializeAttachment({ ...a, seat: a.seat - 1 })
-        }
+        // 1000 is the client's Leave. Anything else is a refresh, a closed tab or a lost network: keep the seat a while.
+        if (code === 1000) return this.freeSeats([att.seat])
+        this.holdSeat(att.seat, att.token)
         this.broadcastLobby()
-        // An empty ad-hoc room goes away after 30s (Colyseus autoDispose); a launched room keeps its invite window.
-        if (rest.length === 0 && meta.launched === 0) {
-          this.setDeadline('expiry', Date.now() + 30_000)
-          this.armAlarm()
-        }
         return
       }
       if (meta.phase !== 'playing') return
       this.ctx.storage.sql.exec('UPDATE seats SET connected = 0 WHERE seat = ?', att.seat)
+      this.setMeta({ [`droppedAt:${att.seat}`]: Date.now() })
       this.broadcastLobby()
+      const before = this.loadState()
+      // 1000 is the client's Leave, as in the waiting room
+      if (code === 1000 && before && adapter.left) {
+        this.advance(meta, adapter.left(before, att.seat, Date.now(), this.rngFor(meta, meta.seq + 1)))
+        if (this.getMeta()?.phase !== 'playing') return
+      }
       this.scheduleDriving()
       if (this.humansConnected() === 0) {
+        const state = this.loadState()
+        if (state) this.syncGameDeadline(state) // stops the clock, for a game that wants that
         const knobs = this.knobs()
         const abandonMs = typeof knobs.abandonMs === 'number' ? knobs.abandonMs : 10 * 60_000
         if (this.deadlines().abandon === null) this.setDeadline('abandon', Date.now() + abandonMs)
         this.armAlarm()
       }
+    }
+
+    /** Waiting only: mark a seat away and start its own countdown. Keyed by token, because seats renumber. */
+    holdSeat(seat: number, token: string): void {
+      const until = Date.now() + this.knobMs('seatHoldMs', SEAT_HOLD_MS)
+      this.ctx.storage.sql.exec('UPDATE seats SET connected = 0 WHERE seat = ?', seat)
+      this.setMeta({ [`heldUntil:${token}`]: until })
+      if (this.deadlines().hold === null) this.setDeadline('hold', until)
+      this.armAlarm()
+    }
+
+    /** Waiting only: seats marked connected with no socket behind them (a restart that lost the close). */
+    reconcileSeats(): void {
+      if (this.getMeta()?.phase !== 'waiting') return
+      const live = new Set(
+        this.ctx.getWebSockets().filter((o) => o.readyState === WebSocket.OPEN).map((o) => this.attachment(o)?.token),
+      )
+      for (const s of this.seats()) if (s.connected === 1 && s.token && !live.has(s.token)) this.holdSeat(s.seat, s.token)
+    }
+
+    /** Waiting only: give up these seats and renumber so seats stay 0..n-1 (bots are only added at start). */
+    freeSeats(gone: number[], emptyMs = 30_000): void {
+      const rest = this.seats().filter((r) => !gone.includes(r.seat))
+      const seatFor = new Map(rest.map((r, i) => [r.seat, i]))
+      this.ctx.storage.sql.exec('DELETE FROM seats')
+      rest.forEach((r, i) =>
+        this.ctx.storage.sql.exec(
+          'INSERT INTO seats (seat, kind, token, seatToken, displayName, connected) VALUES (?, ?, ?, ?, ?, ?)',
+          i, r.kind, r.token, r.seatToken, r.displayName, r.connected,
+        ),
+      )
+      for (const o of this.ctx.getWebSockets()) {
+        const a = this.attachment(o)
+        const seat = a ? seatFor.get(a.seat) : undefined
+        if (!a || seat === undefined || seat === a.seat) continue
+        o.serializeAttachment({ ...a, seat })
+        // the client has to hear it: its seat decides whose board is its own, and who gets Start
+        this.send(o, { t: 'welcome', seat, token: a.token })
+      }
+      this.broadcastLobby()
+      if (rest.length === 0) {
+        // An empty ad-hoc room goes away soon (sooner when its last player pressed Leave); a launched one keeps the invite window it was created with.
+        const meta = this.getMeta()!
+        const invite = meta.launched === 1 ? meta.createdAt + this.knobMs('launchExpireMs', UNSTARTED_EXPIRE_MS) : 0
+        this.setDeadline('expiry', Math.max(invite, Date.now() + emptyMs))
+        this.armAlarm()
+      }
+    }
+
+    fireHold(): void {
+      this.setDeadline('hold', null)
+      if (this.getMeta()?.phase !== 'waiting') return
+      const now = Date.now()
+      const gone: number[] = []
+      let next: number | null = null
+      for (const s of this.seats()) {
+        if (s.connected === 1) continue
+        const until = Number(this.metaValue(`heldUntil:${s.token}`) || 0)
+        if (until <= now) gone.push(s.seat)
+        else next = next === null ? until : Math.min(next, until)
+      }
+      if (next !== null) this.setDeadline('hold', next)
+      if (gone.length > 0) this.freeSeats(gone, EMPTIED_EXPIRE_MS)
+    }
+
+    /** Sockets that never said who they are. */
+    fireHello(): void {
+      this.setDeadline('hello', null)
+      const limit = this.knobMs('helloMs', HELLO_MS)
+      let next: number | null = null
+      for (const ws of this.ctx.getWebSockets()) {
+        if (this.attachment(ws) || ws.readyState !== WebSocket.OPEN) continue
+        const due = ((ws.deserializeAttachment() as { since?: number } | null)?.since ?? 0) + limit
+        if (due <= Date.now()) ws.close(1008, 'no hello')
+        else next = next === null ? due : Math.min(next, due)
+      }
+      if (next !== null) this.setDeadline('hello', next)
     }
 
     async webSocketError(ws: WebSocket): Promise<void> {
@@ -730,7 +923,16 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
     onRejoin(seat: number): void {
       this.setDeadline('abandon', null)
       const meta = this.getMeta()!
-      const state = this.loadState()
+      let state = this.loadState()
+      if (meta.phase === 'playing' && state && adapter.resume && this.deadlines().game === null) {
+        state = adapter.resume(state, Date.now())
+        this.saveState(state, meta.seq)
+        this.syncGameDeadline(state)
+      }
+      if (meta.phase === 'playing' && state && adapter.returned) {
+        state = adapter.returned(state, seat)
+        this.saveState(state, meta.seq)
+      }
       if (meta.phase !== 'waiting' && state) {
         this.sendToSeat(seat, { t: 'snapshot', seq: meta.seq, view: adapter.view(state, seat) })
         if (meta.phase === 'ended') {
@@ -773,6 +975,16 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
       if (!meta || meta.phase === 'playing') {
         this.setDeadline('expiry', null)
         return
+      }
+      if (meta.phase === 'waiting') {
+        this.reconcileSeats()
+        if (this.humansConnected() > 0) {
+          this.setDeadline('expiry', Date.now() + this.knobMs('openExpireMs', UNSTARTED_EXPIRE_MS))
+          return
+        }
+        // someone may still be on their way back; when their hold runs out, freeSeats sets the next expiry
+        const held = Math.max(0, ...this.seats().map((s) => Number(this.metaValue(`heldUntil:${s.token}`) || 0)))
+        if (held > Date.now()) return this.setDeadline('expiry', held + 30_000)
       }
       for (const ws of this.ctx.getWebSockets()) {
         try {

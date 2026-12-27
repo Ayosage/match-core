@@ -22,3 +22,12 @@ function mulberry32(seed: number): Rng {
 export function intentRng(seed: number, seq: number): Rng {
   return mulberry32((seed ^ Math.imul(seq + 1, 0x9e3779b9)) >>> 0)
 }
+
+/**
+ * What a real room draws from. A game deals public things (a board) and secret
+ * things (a deck, the next answers) from one rng, so anything derived from a
+ * short seed can be worked backwards from what the players can see.
+ */
+export const secureRng: Rng = {
+  next: () => crypto.getRandomValues(new Uint32Array(1))[0]! / 4294967296,
+}

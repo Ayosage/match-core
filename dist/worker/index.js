@@ -86,6 +86,8 @@ async function matchFetch(request, env, options = {}) {
   if (url.pathname === "/healthz") return cors(env, json({ ok: true, version: env.APP_VERSION }));
   const creating = request.method === "POST" && (url.pathname === "/matches" || url.pathname === "/matches/open");
   if (creating) {
+    if (url.pathname === "/matches" && (!env.LAUNCH_TOKEN || request.headers.get("authorization") !== `Bearer ${env.LAUNCH_TOKEN}`))
+      return cors(env, json({ error: "bad token" }, 401));
     let body = null;
     try {
       body = await request.json();
