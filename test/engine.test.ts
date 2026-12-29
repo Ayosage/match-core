@@ -25,6 +25,8 @@ describe('engine with the count game', () => {
     await a.next('welcome')
     const b = await Seat.open('CNT2')
     await b.next('welcome')
+    b.send({ t: 'ready', ready: true })
+    await wait(20)
     a.send({ t: 'start' })
     await a.next('snapshot')
     expect((await stub.deadlinesForTest())!.game).not.toBeNull()

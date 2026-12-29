@@ -80,14 +80,17 @@ function cors(env, res) {
   return new Response(res.body, { status: res.status, headers: h });
 }
 var json = (body, status = 200) => Response.json(body, { status, headers: { "cache-control": "no-store" } });
+var fromLauncher = (request, env) => !!env.LAUNCH_TOKEN && request.headers.get("authorization") === `Bearer ${env.LAUNCH_TOKEN}`;
 async function matchFetch(request, env, options = {}) {
   const url = new URL(request.url);
   if (request.method === "OPTIONS") return cors(env, new Response(null, { status: 204 }));
   if (url.pathname === "/healthz") return cors(env, json({ ok: true, version: env.APP_VERSION }));
   const creating = request.method === "POST" && (url.pathname === "/matches" || url.pathname === "/matches/open");
   if (creating) {
-    if (url.pathname === "/matches" && (!env.LAUNCH_TOKEN || request.headers.get("authorization") !== `Bearer ${env.LAUNCH_TOKEN}`))
+    if (url.pathname === "/matches" && !fromLauncher(request, env))
       return cors(env, json({ error: "bad token" }, 401));
+    if (url.pathname === "/matches/open" && !/^application\/json\b/i.test(request.headers.get("content-type") ?? ""))
+      return cors(env, json({ error: "body must be JSON" }, 415));
     let body = null;
     try {
       body = await request.json();
@@ -116,7 +119,8 @@ async function matchFetch(request, env, options = {}) {
       return stub.fetch(request);
     }
     const lobby = await stub.lobby();
-    return cors(env, lobby ? json(lobby) : new Response("no such match", { status: 404 }));
+    if (!lobby) return cors(env, new Response("no such match", { status: 404 }));
+    return cors(env, json(fromLauncher(request, env) ? { ...lobby, seatTokens: await stub.seatTokens() } : lobby));
   }
   return cors(env, new Response("not found", { status: 404 }));
 }

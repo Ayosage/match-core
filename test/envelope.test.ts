@@ -10,6 +10,9 @@ describe('envelope', () => {
     expect(clientEnvelopeSchema.safeParse({ t: 'intent', intent: { type: 'rollDice' } }).success).toBe(true)
     expect(clientEnvelopeSchema.safeParse({ t: 'start' }).success).toBe(true)
     expect(clientEnvelopeSchema.safeParse({ t: 'start', extra: 1 }).success).toBe(false)
+    expect(clientEnvelopeSchema.safeParse({ t: 'ready', ready: true }).success).toBe(true)
+    expect(clientEnvelopeSchema.safeParse({ t: 'ready' }).success).toBe(false)
+    expect(clientEnvelopeSchema.safeParse({ t: 'remove', id: 'x'.repeat(65) }).success).toBe(false)
     expect(clientEnvelopeSchema.safeParse({ t: 'nope' }).success).toBe(false)
   })
   it('accepts the host configure message and rejects a malformed one', () => {

@@ -2,7 +2,7 @@ import {
   clientEnvelopeSchema,
   lobbyPayloadSchema,
   serverEnvelopeSchema
-} from "./chunk-7VKXMC5V.js";
+} from "./chunk-UP34Z6EL.js";
 export {
   clientEnvelopeSchema,
   lobbyPayloadSchema,
