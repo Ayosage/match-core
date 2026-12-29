@@ -55,6 +55,8 @@ var EMPTIED_EXPIRE_MS = 10 * 6e4;
 var PILOT_GRACE_MS = 15e3;
 var HELLO_MS = 15e3;
 var MAX_SOCKETS = 64;
+var MAX_SOCKETS_PER_SEAT = 6;
+var GHOST_CHECK_MS = 5 * 6e4;
 var MAX_FRAME = 4096;
 var BURST = 40;
 var REFILL_PER_SECOND = 10;
@@ -65,6 +67,7 @@ CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK (id = 1), json TE
 CREATE TABLE IF NOT EXISTS timers (k TEXT PRIMARY KEY, at INTEGER);
 CREATE TABLE IF NOT EXISTS memory (seat INTEGER PRIMARY KEY, json TEXT NOT NULL);
 `;
+var REMOVED = { t: "error", code: "REMOVED", message: "The host removed you from the room." };
 function createMatchObject(adapter) {
   return class MatchObject extends DurableObject {
     /**
@@ -212,11 +215,14 @@ function createMatchObject(adapter) {
         seatNames: seats.map((s, i) => s.displayName ?? names[i] ?? "")
       };
     }
+    seatTokens() {
+      return this.seats().flatMap((s) => s.kind === "human" && s.seatToken ? [s.seatToken] : []);
+    }
     // ---- sockets -----------------------------------------------------------
     async fetch(request) {
       if (request.headers.get("Upgrade") !== "websocket") return new Response("expected websocket", { status: 426 });
       if (this.getMeta() === null) return new Response("no such match", { status: 404 });
-      if (this.ctx.getWebSockets().length >= MAX_SOCKETS) return new Response("too many connections", { status: 429 });
+      if (this.openSockets().length >= MAX_SOCKETS) return new Response("too many connections", { status: 429 });
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
       this.ctx.acceptWebSocket(server);
@@ -227,6 +233,10 @@ function createMatchObject(adapter) {
       }
       return new Response(null, { status: 101, webSocket: client });
     }
+    /** The runtime can still list a socket we closed, until the other side agrees. */
+    openSockets() {
+      return this.ctx.getWebSockets().filter((o) => o.readyState === WebSocket.OPEN);
+    }
     send(ws, msg) {
       try {
         ws.send(JSON.stringify(msg));
@@ -235,7 +245,7 @@ function createMatchObject(adapter) {
     }
     attachment(ws) {
       const a = ws.deserializeAttachment();
-      return typeof a?.seat === "number" && typeof a.token === "string" ? { seat: a.seat, token: a.token } : null;
+      return typeof a?.seat === "number" && typeof a.token === "string" ? { seat: a.seat, token: a.token, at: a.at ?? 0 } : null;
     }
     sendToSeat(seat, msg) {
       for (const ws of this.ctx.getWebSockets()) {
@@ -261,6 +271,9 @@ function createMatchObject(adapter) {
     }
     hostSeat() {
       return 0;
+    }
+    socketsPerSeat() {
+      return MAX_SOCKETS_PER_SEAT;
     }
     /** Kept by token, so it survives a refresh and a change of seat. */
     handleReady(seat, ready) {
@@ -292,13 +305,15 @@ function createMatchObject(adapter) {
       if (!row?.token || row.seat === seat) return;
       const theirs = this.ctx.getWebSockets().filter((ws) => this.attachment(ws)?.token === row.token);
       for (const ws of theirs) ws.serializeAttachment({ since: Date.now() });
+      this.setMeta({ [`removed:${row.token}`]: 1 });
       this.freeSeats([row.seat]);
       for (const ws of theirs) {
-        this.send(ws, { t: "error", code: "REMOVED", message: "The host removed you from the room." });
+        this.send(ws, REMOVED);
         void this.drop(ws, 4001, "removed");
       }
     }
     async webSocketMessage(ws, raw) {
+      if (ws.readyState !== WebSocket.OPEN) return;
       if ((typeof raw === "string" ? raw.length : raw.byteLength) > MAX_FRAME) return this.drop(ws, 1009, "message too large");
       if (!this.allow(ws)) return this.drop(ws, 1008, "too many messages");
       let parsed;
@@ -309,20 +324,21 @@ function createMatchObject(adapter) {
       }
       const env = clientEnvelopeSchema.safeParse(parsed);
       if (!env.success) return this.send(ws, { t: "error", code: "BAD_MESSAGE", message: "malformed message" });
-      const att = this.attachment(ws);
+      if (env.data.t === "hello") return this.handleHello(ws, env.data);
+      const token = this.attachment(ws)?.token;
+      const seat = token ? this.seats().find((s) => s.token === token)?.seat : void 0;
+      if (seat === void 0) return;
       switch (env.data.t) {
-        case "hello":
-          return this.handleHello(ws, env.data);
         case "start":
-          return att ? this.handleStart(att.seat) : void 0;
+          return this.handleStart(seat);
         case "configure":
-          return att ? this.handleConfigure(att.seat, env.data.players, env.data.bots) : void 0;
+          return this.handleConfigure(seat, env.data.players, env.data.bots);
         case "ready":
-          return att ? this.handleReady(att.seat, env.data.ready) : void 0;
+          return this.handleReady(seat, env.data.ready);
         case "remove":
-          return att ? this.handleRemove(att.seat, env.data.id) : void 0;
+          return this.handleRemove(seat, env.data.id);
         case "intent":
-          return att ? this.handleIntent(att.seat, env.data.intent) : void 0;
+          return this.handleIntent(seat, env.data.intent);
       }
     }
     /** Close from our side, and settle the seat now: the runtime may not report a close we made. */
@@ -340,6 +356,7 @@ function createMatchObject(adapter) {
       if (!meta) return this.send(ws, { t: "error", code: "NOT_FOUND", message: "no such match" });
       const already = this.attachment(ws);
       if (already) return this.send(ws, { t: "welcome", seat: already.seat, token: already.token });
+      if (hello.token && this.metaValue(`removed:${hello.token}`) === "1") return this.send(ws, REMOVED);
       if (hello.token) {
         const row = this.seats().find((s) => s.kind === "human" && s.token === hello.token);
         if (!row) return this.send(ws, { t: "error", code: "BAD_TOKEN", message: "token invalid or expired" });
@@ -352,11 +369,14 @@ function createMatchObject(adapter) {
       if (meta.phase !== "waiting")
         return this.send(ws, { t: "error", code: "NOT_WAITING", message: "match already started" });
       const humansWanted = meta.targetPlayers - meta.botCount;
-      if (seats.filter((s) => s.kind === "human").length >= humansWanted)
-        return this.send(ws, { t: "error", code: "FULL", message: "match is full" });
       const hostToken = this.metaValue("hostSeatToken");
       const isHost = !!hostToken && hello.seatToken === hostToken;
-      const displayName = hello.displayName ?? (isHost ? this.metaValue("hostDisplayName") : null);
+      const kept = isHost ? 0 : this.hostChair();
+      if (seats.filter((s) => s.kind === "human").length + kept >= humansWanted)
+        return this.send(ws, { t: "error", code: "FULL", message: "match is full" });
+      if (isHost) this.setMeta({ hostCame: 1 });
+      const named = hello.displayName?.replace(/[\p{Cc}\p{Cs}]/gu, "").trim();
+      const displayName = named || (isHost ? this.metaValue("hostDisplayName") : null);
       let seat = seats.length;
       const token = crypto.randomUUID();
       this.ctx.storage.sql.exec(
@@ -382,6 +402,14 @@ function createMatchObject(adapter) {
       }
       this.seatSocket(ws, seat, token, false);
     }
+    /** 1 while a launcher's host has yet to arrive for the first time: their chair is kept, however many strangers come first. */
+    hostChair() {
+      const token = this.metaValue("hostSeatToken");
+      if (!token || this.metaValue("hostCame") === "1") return 0;
+      if (!this.seats().some((s) => s.seatToken === token)) return 1;
+      this.setMeta({ hostCame: 1 });
+      return 0;
+    }
     /** Host only, while waiting: resize the table. Never starts it; that is the host's Start. */
     handleConfigure(seat, players, bots) {
       const meta = this.getMeta();
@@ -394,7 +422,7 @@ function createMatchObject(adapter) {
         return this.sendToSeat(seat, { t: "error", code: "BAD_CONFIG", message: `Players must be ${min} to ${max}.` });
       if (!Number.isInteger(bots) || bots < 0 || bots > players - 1)
         return this.sendToSeat(seat, { t: "error", code: "BAD_CONFIG", message: `Bots must be 0 to ${players - 1}.` });
-      const humans = this.seats().filter((s) => s.kind === "human").length;
+      const humans = this.seats().filter((s) => s.kind === "human").length + this.hostChair();
       if (humans > players - bots)
         return this.sendToSeat(seat, {
           t: "error",
@@ -406,7 +434,9 @@ function createMatchObject(adapter) {
     }
     /** Bind the socket to a seat, welcome it, and tell everyone the lobby changed. */
     seatSocket(ws, seat, token, rejoin) {
-      ws.serializeAttachment({ seat, token });
+      const mine = this.openSockets().map((o) => ({ o, a: this.attachment(o) })).filter(({ o, a }) => o !== ws && a?.token === token).sort((x, y) => x.a.at - y.a.at);
+      ws.serializeAttachment({ seat, token, at: Math.max(Date.now(), (mine.at(-1)?.a.at ?? 0) + 1) });
+      for (const { o } of mine.slice(0, Math.max(0, mine.length + 1 - this.socketsPerSeat()))) void this.drop(o, 4e3, "opened elsewhere");
       this.ctx.storage.sql.exec("UPDATE seats SET connected = 1 WHERE seat = ?", seat);
       this.setMeta({ [`droppedAt:${seat}`]: null });
       if (this.getMeta()?.phase === "waiting") {
@@ -454,7 +484,7 @@ function createMatchObject(adapter) {
       this.setMeta({ phase: "playing" });
       this.ctx.storage.sql.exec("DELETE FROM meta WHERE k LIKE 'ready:%'");
       for (const s of this.seats()) if (s.connected === 0) this.setMeta({ [`droppedAt:${s.seat}`]: now });
-      this.setDeadline("expiry", null);
+      this.setDeadline("expiry", now + this.knobMs("ghostCheckMs", GHOST_CHECK_MS));
       this.setDeadline("hold", null);
       this.broadcastLobby();
       this.broadcastViews();
@@ -743,14 +773,24 @@ function createMatchObject(adapter) {
         return;
       }
       if (meta.phase !== "playing") return;
-      this.ctx.storage.sql.exec("UPDATE seats SET connected = 0 WHERE seat = ?", att.seat);
-      this.setMeta({ [`droppedAt:${att.seat}`]: Date.now() });
-      this.broadcastLobby();
+      this.markAway([att.seat]);
       const before = this.loadState();
       if (code === 1e3 && before && adapter.left) {
         this.advance(meta, adapter.left(before, att.seat, Date.now(), this.rngFor(meta, meta.seq + 1)));
         if (this.getMeta()?.phase !== "playing") return;
       }
+      this.afterDrop();
+    }
+    /** Playing only: these people have no socket any more. */
+    markAway(seats) {
+      for (const seat of seats) {
+        this.ctx.storage.sql.exec("UPDATE seats SET connected = 0 WHERE seat = ?", seat);
+        this.setMeta({ [`droppedAt:${seat}`]: Date.now() });
+      }
+      this.broadcastLobby();
+    }
+    /** Playing only: somebody else moves for them, and with nobody left the match is on its way out. */
+    afterDrop() {
       this.scheduleDriving();
       if (this.humansConnected() === 0) {
         const state = this.loadState();
@@ -769,13 +809,17 @@ function createMatchObject(adapter) {
       if (this.deadlines().hold === null) this.setDeadline("hold", until);
       this.armAlarm();
     }
-    /** Waiting only: seats marked connected with no socket behind them (a restart that lost the close). */
+    /** Seats marked connected with no socket behind them (a restart that lost the close). */
     reconcileSeats() {
-      if (this.getMeta()?.phase !== "waiting") return;
-      const live = new Set(
-        this.ctx.getWebSockets().filter((o) => o.readyState === WebSocket.OPEN).map((o) => this.attachment(o)?.token)
-      );
-      for (const s of this.seats()) if (s.connected === 1 && s.token && !live.has(s.token)) this.holdSeat(s.seat, s.token);
+      const phase = this.getMeta()?.phase;
+      if (phase !== "waiting" && phase !== "playing") return;
+      const live = new Set(this.openSockets().map((o) => this.attachment(o)?.token));
+      const ghosts = this.seats().filter((s) => s.connected === 1 && s.token && !live.has(s.token));
+      if (phase === "waiting") for (const s of ghosts) this.holdSeat(s.seat, s.token);
+      else if (ghosts.length > 0) {
+        this.markAway(ghosts.map((s) => s.seat));
+        this.afterDrop();
+      }
     }
     /** Waiting only: give up these seats and renumber so seats stay 0..n-1 (bots are only added at start). */
     freeSeats(gone, emptyMs = 3e4) {
@@ -798,7 +842,11 @@ function createMatchObject(adapter) {
       for (const o of this.ctx.getWebSockets()) {
         const a = this.attachment(o);
         const seat = a ? seatFor.get(a.seat) : void 0;
-        if (!a || seat === void 0 || seat === a.seat) continue;
+        if (!a || seat === a.seat) continue;
+        if (seat === void 0) {
+          o.serializeAttachment({ since: Date.now() });
+          continue;
+        }
         o.serializeAttachment({ ...a, seat });
         this.send(o, { t: "welcome", seat, token: a.token });
       }
@@ -888,9 +936,10 @@ function createMatchObject(adapter) {
     }
     async fireExpiry() {
       const meta = this.getMeta();
-      if (!meta || meta.phase === "playing") {
-        this.setDeadline("expiry", null);
-        return;
+      if (!meta) return this.setDeadline("expiry", null);
+      if (meta.phase === "playing") {
+        this.setDeadline("expiry", Date.now() + this.knobMs("ghostCheckMs", GHOST_CHECK_MS));
+        return this.reconcileSeats();
       }
       if (meta.phase === "waiting") {
         this.reconcileSeats();

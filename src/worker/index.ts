@@ -9,6 +9,7 @@ export * from './launch'
 export interface MatchStub {
   create(opts: CreateOptions): Promise<CreateResult>
   lobby(): Promise<LobbyPayload | null>
+  seatTokens(): Promise<string[]>
   fetch(request: Request): Promise<Response>
 }
 
@@ -39,6 +40,8 @@ function cors(env: MatchEnv, res: Response): Response {
 
 const json = (body: unknown, status = 200) => Response.json(body, { status, headers: { 'cache-control': 'no-store' } })
 
+const fromLauncher = (request: Request, env: MatchEnv) => !!env.LAUNCH_TOKEN && request.headers.get('authorization') === `Bearer ${env.LAUNCH_TOKEN}`
+
 /** healthz, POST /matches (bearer), POST /matches/open, GET /matches/:code, GET /matches/:code/ws. */
 export async function matchFetch(request: Request, env: MatchEnv, options: MatchFetchOptions = {}): Promise<Response> {
   const url = new URL(request.url)
@@ -48,8 +51,11 @@ export async function matchFetch(request: Request, env: MatchEnv, options: Match
   const creating = request.method === 'POST' && (url.pathname === '/matches' || url.pathname === '/matches/open')
   if (creating) {
     // the token first: nobody else gets their body read
-    if (url.pathname === '/matches' && (!env.LAUNCH_TOKEN || request.headers.get('authorization') !== `Bearer ${env.LAUNCH_TOKEN}`))
+    if (url.pathname === '/matches' && !fromLauncher(request, env))
       return cors(env, json({ error: 'bad token' }, 401))
+    // Another website can only send this header after a preflight, which it fails: its visitors' allowance is not its to spend.
+    if (url.pathname === '/matches/open' && !/^application\/json\b/i.test(request.headers.get('content-type') ?? ''))
+      return cors(env, json({ error: 'body must be JSON' }, 415))
     let body: unknown = null
     try {
       body = await request.json()
@@ -83,7 +89,9 @@ export async function matchFetch(request: Request, env: MatchEnv, options: Match
       return stub.fetch(request)
     }
     const lobby = await stub.lobby()
-    return cors(env, lobby ? json(lobby) : new Response('no such match', { status: 404 }))
+    if (!lobby) return cors(env, new Response('no such match', { status: 404 }))
+    // a seat token takes its seat, so only the launcher that made them hears which are in use
+    return cors(env, json(fromLauncher(request, env) ? { ...lobby, seatTokens: await stub.seatTokens() } : lobby))
   }
   return cors(env, new Response('not found', { status: 404 }))
 }

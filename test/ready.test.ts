@@ -110,7 +110,7 @@ describe('remove', () => {
     await until(() => expect(b!.s.closed).toBe(true))
     expect((await lobby('RMV1')).seatNames).toEqual(['Ana', 'Bea'])
     const old = await Seat.open('RMV1', { token: b!.token })
-    expect((await old.next('error')).code).toBe('BAD_TOKEN')
+    expect((await old.next('error')).code).toBe('REMOVED')
     a!.s.send({ t: 'start' })
     await c!.s.next('snapshot')
   })

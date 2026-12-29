@@ -1,4 +1,4 @@
-import { a as CreateResult, C as CreateOptions } from '../match-object-DXCmFdHn.js';
+import { a as CreateResult, C as CreateOptions } from '../match-object-BAwWI2DX.js';
 import { LobbyPayload } from '../envelope.js';
 import 'cloudflare:workers';
 import 'zod';
@@ -47,6 +47,7 @@ declare function handleOpenMatch(body: unknown, deps: LaunchDeps): Promise<Launc
 interface MatchStub {
     create(opts: CreateOptions): Promise<CreateResult>;
     lobby(): Promise<LobbyPayload | null>;
+    seatTokens(): Promise<string[]>;
     fetch(request: Request): Promise<Response>;
 }
 interface MatchEnv {

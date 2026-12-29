@@ -139,6 +139,8 @@ interface MatchEnv {
 interface MatchObjectApi<S> {
     create(opts: CreateOptions): Promise<CreateResult>;
     lobby(): LobbyPayload | null;
+    /** The personal links whose people hold a seat. For the launcher only: a token takes its seat. */
+    seatTokens(): string[];
     fetch(request: Request): Promise<Response>;
     webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer): Promise<void>;
     webSocketClose(ws: WebSocket, code?: number): Promise<void>;
@@ -151,6 +153,8 @@ interface MatchObjectApi<S> {
     handleRemove(seat: number, id: string): void;
     /** Whose Start it is. They never need to press Ready. */
     hostSeat(): number;
+    /** How many open tabs one person may have. The oldest closes to make room. */
+    socketsPerSeat(): number;
     /** Tells the host who is not ready and returns true. Call it first in a handleStart that changes anything before super's. */
     refuseUnready(): boolean;
     sendToSeat(seat: number, msg: ServerEnvelope): void;
