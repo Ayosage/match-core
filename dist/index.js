@@ -271,6 +271,9 @@ function createMatchObject(adapter) {
       this.broadcastLobby();
     }
     refuseUnready() {
+      const before = this.seats().filter((s) => s.connected === 1).length;
+      this.reconcileSeats();
+      if (this.seats().filter((s) => s.connected === 1).length !== before) this.broadcastLobby();
       const host = this.hostSeat();
       const slow = this.seats().filter((s) => s.connected === 1 && s.seat !== host && !this.isReady(s));
       if (slow.length === 0) return false;
@@ -332,6 +335,7 @@ function createMatchObject(adapter) {
       return this.webSocketClose(ws, code);
     }
     handleHello(ws, hello) {
+      if (ws.readyState !== WebSocket.OPEN) return;
       const meta = this.getMeta();
       if (!meta) return this.send(ws, { t: "error", code: "NOT_FOUND", message: "no such match" });
       const already = this.attachment(ws);
@@ -776,6 +780,8 @@ function createMatchObject(adapter) {
     /** Waiting only: give up these seats and renumber so seats stay 0..n-1 (bots are only added at start). */
     freeSeats(gone, emptyMs = 3e4) {
       const rest = this.seats().filter((r) => !gone.includes(r.seat));
+      for (const s of this.seats())
+        if (gone.includes(s.seat)) this.ctx.storage.sql.exec("DELETE FROM meta WHERE k IN (?, ?)", `ready:${s.token}`, `heldUntil:${s.token}`);
       const seatFor = new Map(rest.map((r, i) => [r.seat, i]));
       this.ctx.storage.sql.exec("DELETE FROM seats");
       rest.forEach(

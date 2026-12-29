@@ -1,8 +1,7 @@
 import { env, runInDurableObject } from 'cloudflare:test'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { createRoom, Seat } from './ws'
 
-const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
 const lobby = async (code: string) => (await env.MATCH.getByName(code).lobby())!
 
 async function table(code: string, names: string[]) {
@@ -12,9 +11,17 @@ async function table(code: string, names: string[]) {
     const s = await Seat.open(code, { displayName })
     out.push({ s, token: (await s.next('welcome')).token })
   }
-  await wait(10)
   return out
 }
+/** Everything this socket has sent has been dealt with: a second hello is answered with the seat it already has. */
+async function done(...all: { s: Seat }[]) {
+  for (const { s } of all) {
+    s.inbox.splice(0, s.inbox.length, ...s.inbox.filter((m) => m.t !== 'welcome'))
+    s.send({ t: 'hello' })
+    await s.next('welcome')
+  }
+}
+const until = (check: () => unknown) => vi.waitFor(check, 5_000)
 /** The newest word on who is ready. */
 const people = (s: Seat) => s.inbox.filter((m) => m.t === 'people').at(-1)!.people
 const id = (p: { token: string }) => p.token.slice(0, 8)
@@ -25,17 +32,17 @@ describe('ready', () => {
     a!.s.send({ t: 'start' })
     expect(await a!.s.next('error')).toMatchObject({ code: 'NOT_READY', message: '2 people are not ready yet. Wait for them, or remove them.' })
     b!.s.send({ t: 'ready', ready: true })
-    await wait(10)
-    expect(people(c!.s).map((p) => p.ready)).toEqual([false, true, false])
+    await done(a!, b!)
+    await until(() => expect(people(c!.s).map((p) => p.ready)).toEqual([false, true, false]))
     a!.s.send({ t: 'start' })
     expect((await a!.s.next('error')).message).toBe('Bea is not ready yet. Wait for them, or remove them.')
     c!.s.send({ t: 'ready', ready: true })
     c!.s.send({ t: 'ready', ready: false })
-    await wait(10)
+    await done(a!, c!)
     a!.s.send({ t: 'start' })
     expect((await a!.s.next('error')).code).toBe('NOT_READY')
     c!.s.send({ t: 'ready', ready: true })
-    await wait(10)
+    await done(a!, c!)
     a!.s.send({ t: 'start' })
     await a!.s.next('snapshot')
   })
@@ -43,14 +50,13 @@ describe('ready', () => {
   it('does not wait for somebody who is away, and keeps Ready through a refresh', async () => {
     const [a, b, c] = await table('RDY2', ['Ana', 'Theo', 'Bea'])
     b!.s.send({ t: 'ready', ready: true })
-    await wait(10)
+    await done(b!)
     b!.s.drop()
     c!.s.drop()
-    await wait(30)
+    await until(async () => expect((await lobby('RDY2')).connected).toEqual([true, false, false]))
     const back = await Seat.open('RDY2', { token: b!.token })
     await back.next('welcome')
-    await wait(10)
-    expect(people(back)[1]!.ready).toBe(true)
+    await until(() => expect(people(back)[1]!.ready).toBe(true))
     a!.s.send({ t: 'start' })
     await a!.s.next('snapshot')
   })
@@ -58,10 +64,9 @@ describe('ready', () => {
   it('stays with the person when seats move, and the new host needs none', async () => {
     const [a, b, c] = await table('RDY3', ['Ana', 'Theo', 'Bea'])
     c!.s.send({ t: 'ready', ready: true })
-    await wait(10)
+    await done(c!)
     a!.s.close()
-    await wait(20)
-    expect(people(b!.s)).toEqual([{ id: id(b!), ready: false }, { id: id(c!), ready: true }])
+    await until(() => expect(people(b!.s)).toEqual([{ id: id(b!), ready: false }, { id: id(c!), ready: true }]))
     b!.s.send({ t: 'start' })
     await b!.s.next('snapshot')
   })
@@ -69,13 +74,29 @@ describe('ready', () => {
   it('is forgotten once a game starts', async () => {
     const [a, b] = await table('RDY4', ['Ana', 'Theo'])
     b!.s.send({ t: 'ready', ready: true })
-    await wait(10)
+    await done(b!)
     a!.s.send({ t: 'start' })
     await a!.s.next('snapshot')
     b!.s.send({ t: 'ready', ready: true }) // late, and not for this phase
-    await wait(10)
+    await done(a!, b!)
     const count = await runInDurableObject(env.MATCH.getByName('RDY4'), (_o, ctx) => ctx.storage.sql.exec("SELECT 1 FROM meta WHERE k LIKE 'ready:%'").toArray().length)
     expect(count).toBe(0)
+  })
+})
+
+describe('seats nobody is in', () => {
+  it('do not hold up Start when a restart lost the close, and rows do not pile up', async () => {
+    const [a, b] = await table('RDY5', ['Ana', 'Theo'])
+    b!.s.send({ t: 'ready', ready: true })
+    await done(b!)
+    b!.s.close()
+    await until(async () => expect((await lobby('RDY5')).seats).toHaveLength(1))
+    await runInDurableObject(env.MATCH.getByName('RDY5'), (_o, ctx) => {
+      expect(ctx.storage.sql.exec("SELECT 1 FROM meta WHERE k LIKE 'ready:%'").toArray()).toHaveLength(0)
+      ctx.storage.sql.exec("INSERT INTO seats (seat, kind, token, connected) VALUES (1, 'human', 'ghost', 1)")
+    })
+    a!.s.send({ t: 'start' })
+    await a!.s.next('snapshot')
   })
 })
 
@@ -83,11 +104,10 @@ describe('remove', () => {
   it('the host sends one person away; they are told, and their socket can do nothing more', async () => {
     const [a, b, c] = await table('RMV1', ['Ana', 'Theo', 'Bea'])
     c!.s.send({ t: 'ready', ready: true })
-    await wait(10)
+    await done(c!)
     a!.s.send({ t: 'remove', id: id(b!) })
     expect((await b!.s.next('error')).code).toBe('REMOVED')
-    await wait(20)
-    expect(b!.s.closed).toBe(true)
+    await until(() => expect(b!.s.closed).toBe(true))
     expect((await lobby('RMV1')).seatNames).toEqual(['Ana', 'Bea'])
     const old = await Seat.open('RMV1', { token: b!.token })
     expect((await old.next('error')).code).toBe('BAD_TOKEN')
@@ -98,12 +118,12 @@ describe('remove', () => {
   it('removes the person meant, even when somebody in front of them left first', async () => {
     const [a, b, c] = await table('RMV2', ['Ana', 'Theo', 'Bea'])
     b!.s.close()
-    await wait(20)
+    await until(async () => expect((await lobby('RMV2')).seats).toHaveLength(2))
     a!.s.send({ t: 'remove', id: id(b!) })
-    await wait(20)
+    await done(a!)
     expect((await lobby('RMV2')).seatNames).toEqual(['Ana', 'Bea'])
     a!.s.send({ t: 'remove', id: id(c!) })
-    await wait(20)
+    await done(a!)
     expect((await lobby('RMV2')).seatNames).toEqual(['Ana'])
   })
 
@@ -113,7 +133,7 @@ describe('remove', () => {
     expect((await b!.s.next('error')).code).toBe('NOT_HOST')
     a!.s.send({ t: 'remove', id: id(a!) })
     b!.s.send({ t: 'ready', ready: true })
-    await wait(10)
+    await done(a!, b!)
     a!.s.send({ t: 'start' })
     await a!.s.next('snapshot')
     a!.s.send({ t: 'remove', id: id(b!) })
@@ -124,9 +144,9 @@ describe('remove', () => {
   it('clears out a seat held for somebody who is away', async () => {
     const [a, b] = await table('RMV4', ['Ana', 'Theo'])
     b!.s.drop()
-    await wait(30)
+    await until(async () => expect((await lobby('RMV4')).connected).toEqual([true, false]))
     a!.s.send({ t: 'remove', id: id(b!) })
-    await wait(10)
+    await done(a!)
     expect((await lobby('RMV4')).seats).toHaveLength(1)
   })
 })

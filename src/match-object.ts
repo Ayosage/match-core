@@ -359,6 +359,10 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
     }
 
     refuseUnready(): boolean {
+      // a restart can lose a close, and nobody should wait for a seat with no one in it
+      const before = this.seats().filter((s) => s.connected === 1).length
+      this.reconcileSeats()
+      if (this.seats().filter((s) => s.connected === 1).length !== before) this.broadcastLobby()
       const host = this.hostSeat()
       // somebody who is away cannot press it, and must not hold up the rest
       const slow = this.seats().filter((s) => s.connected === 1 && s.seat !== host && !this.isReady(s))
@@ -427,6 +431,7 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
     }
 
     handleHello(ws: WebSocket, hello: { token?: string; seatToken?: string; displayName?: string }): void {
+      if (ws.readyState !== WebSocket.OPEN) return // on its way out: it must not take a seat
       const meta = this.getMeta()
       if (!meta) return this.send(ws, { t: 'error', code: 'NOT_FOUND', message: 'no such match' })
       const already = this.attachment(ws)
@@ -930,6 +935,8 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
     /** Waiting only: give up these seats and renumber so seats stay 0..n-1 (bots are only added at start). */
     freeSeats(gone: number[], emptyMs = 30_000): void {
       const rest = this.seats().filter((r) => !gone.includes(r.seat))
+      for (const s of this.seats())
+        if (gone.includes(s.seat)) this.ctx.storage.sql.exec('DELETE FROM meta WHERE k IN (?, ?)', `ready:${s.token}`, `heldUntil:${s.token}`)
       const seatFor = new Map(rest.map((r, i) => [r.seat, i]))
       this.ctx.storage.sql.exec('DELETE FROM seats')
       rest.forEach((r, i) =>
