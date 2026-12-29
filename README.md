@@ -11,7 +11,7 @@ Used by Meridian (Catan) and Wordy Champions.
 ## Install
 
 ```json
-"@ayosage/match-core": "github:Ayosage/match-core#v0.1.3"
+"@ayosage/match-core": "github:Ayosage/match-core#v0.1.8"
 ```
 
 `dist/` is committed, so installing needs no build step. After changing `src/`,

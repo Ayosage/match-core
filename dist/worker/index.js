@@ -1,9 +1,10 @@
 import {
+  EMPTY_ROOM_MS,
   randomCode
-} from "../chunk-WURP3JNE.js";
+} from "../chunk-L65STPAT.js";
 
 // src/worker/launch.ts
-var LAUNCH_EXPIRE_MS = 30 * 60 * 1e3;
+var LAUNCH_EXPIRE_MS = EMPTY_ROOM_MS;
 var CODE_ATTEMPTS = 20;
 async function allocate(deps, options) {
   for (let attempt = 0; attempt < CODE_ATTEMPTS; attempt++) {

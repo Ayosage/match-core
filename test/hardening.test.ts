@@ -96,6 +96,99 @@ describe('a launched room', () => {
   })
 })
 
+describe('who is host', () => {
+  const launchFor = (code: string, launchExpireMs: number) =>
+    stub(code).create({ players: 4, bots: 0, launched: true, clientOrigin: 'http://localhost:5173', host: { seatToken: 'st_host', displayName: 'Ana' }, knobs: { launchExpireMs } })
+
+  it('is the next person once the launcher has not come in time, and stays them', async () => {
+    await launchFor('HST1', 200)
+    const all = []
+    for (const displayName of ['Theo', 'Bea', 'Kit']) all.push(await sit('HST1', { displayName }))
+    expect((await (await Seat.open('HST1', { displayName: 'Lou' })).next('error')).code).toBe('FULL')
+    await new Promise((r) => setTimeout(r, 250))
+    all[2]!.s.close()
+    await until(async () => expect((await lobby('HST1')).seats).toHaveLength(2))
+    await sit('HST1', { displayName: 'Lou' })
+    await sit('HST1', { seatToken: 'st_host' })
+    expect((await lobby('HST1')).seatNames).toEqual(['Theo', 'Bea', 'Lou', 'Ana'])
+  })
+
+  it('passes to the next person when the host leaves, or drops and does not come back', async () => {
+    await createRoom('HST2', 4, 0, { seatHoldMs: 100 })
+    const a = await sit('HST2', { displayName: 'Ana' })
+    const b = await sit('HST2', { displayName: 'Theo' })
+    const c = await sit('HST2', { displayName: 'Bea' })
+    a.s.drop()
+    await until(async () => expect((await lobby('HST2')).seatNames).toEqual(['Theo', 'Bea']))
+    b.s.close()
+    await until(async () => expect((await lobby('HST2')).seatNames).toEqual(['Bea']))
+    c.s.send({ t: 'configure', players: 3, bots: 0 })
+    await until(async () => expect((await lobby('HST2')).targetPlayers).toBe(3))
+  })
+})
+
+describe('a launched room', () => {
+  it('is not started by a stranger while its host is on the way', async () => {
+    await launch('WAY1', 3)
+    const theo = await sit('WAY1', { displayName: 'Theo' })
+    theo.s.send({ t: 'start' })
+    expect(await theo.s.next('error')).toMatchObject({ code: 'HOST_AWAY', message: 'Ana opened this game and is not here yet. If they do not come within five minutes, you can start it.' })
+    const ana = await sit('WAY1', { seatToken: 'st_host' })
+    theo.s.send({ t: 'ready', ready: true })
+    await until(async () => { ana.s.send({ t: 'start' }); expect((await lobby('WAY1')).phase).toBe('playing') })
+  })
+
+  it('is the next person\'s to start once the host has not come', async () => {
+    await stub('WAY2').create({ players: 2, bots: 0, launched: true, clientOrigin: 'x', host: { seatToken: 'st_host', displayName: 'Ana' }, knobs: { launchExpireMs: 50 } })
+    const theo = await sit('WAY2', { displayName: 'Theo' })
+    await new Promise((r) => setTimeout(r, 80))
+    theo.s.send({ t: 'start' })
+    await until(async () => expect((await lobby('WAY2')).phase).toBe('playing'))
+  })
+})
+
+describe('a result', () => {
+  it('is sent as it was when the match ended, and a later one does not replace it', async () => {
+    await stub('RPT1').create({ players: 2, bots: 0, clientOrigin: 'x', callback: { url: 'http://localhost:1/results', token: 'cb' } })
+    await sit('RPT1', { displayName: 'Ana', seatToken: 'st_ana' })
+    const sent: string[] = []
+    let answer = 500
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => { sent.push(String(init.body)); return new Response(null, { status: answer }) })
+    try {
+      await runInDurableObject(stub('RPT1'), async (o, ctx) => {
+        const inner = o as unknown as { setMeta(v: Record<string, unknown>): void; queueReport(status: string): void; fireWebhook(): Promise<void>; deadlines(): { webhook: number | null } }
+        inner.setMeta({ resultJson: JSON.stringify([{ seat: 0, placement: 1, winner: true, stats: { points: 12 } }]) })
+        inner.queueReport('completed')
+        await inner.fireWebhook()
+        // the room opens again while Steward is down, and another match ends
+        ctx.storage.sql.exec("DELETE FROM meta WHERE k = 'resultJson'")
+        inner.queueReport('abandoned')
+        answer = 200
+        await inner.fireWebhook()
+        expect(inner.deadlines().webhook).toBeNull()
+      })
+    } finally { vi.unstubAllGlobals() }
+    expect(sent).toHaveLength(2)
+    expect(sent[1]).toBe(sent[0])
+    expect(JSON.parse(sent[0]!)).toEqual({ code: 'RPT1', status: 'completed', seats: [{ seatToken: 'st_ana', displayName: 'Ana', placement: 1, winner: true, stats: { points: 12 } }] })
+  })
+})
+
+describe('a room whose last result is still being sent', () => {
+  it('stays until it has gone', async () => {
+    await stub('RPT2').create({ players: 2, bots: 0, clientOrigin: 'x', callback: { url: 'http://localhost:1/results', token: 'cb' } })
+    await runInDurableObject(stub('RPT2'), async (o) => {
+      const inner = o as unknown as { setDeadline(k: string, at: number | null): void; fireExpiry(): Promise<void>; lobby(): unknown }
+      inner.setDeadline('webhook', Date.now() + 60_000)
+      await inner.fireExpiry()
+      expect(inner.lobby()).not.toBeNull()
+      inner.setDeadline('webhook', null)
+      await inner.fireExpiry()
+      expect(inner.lobby()).toBeNull()
+    })
+  })
+})
+
 describe('which personal links are seated', () => {
   it('is told to the launcher and to nobody else', async () => {
     await createRoom('HRD9', 4, 0)

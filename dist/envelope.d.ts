@@ -173,13 +173,13 @@ declare const serverEnvelopeSchema: z.ZodDiscriminatedUnion<"t", [z.ZodObject<{
     code: z.ZodString;
     message: z.ZodString;
 }, "strict", z.ZodTypeAny, {
+    t: "error";
     code: string;
     message: string;
-    t: "error";
 }, {
+    t: "error";
     code: string;
     message: string;
-    t: "error";
 }>, z.ZodObject<{
     t: z.ZodLiteral<"ended">;
     reason: z.ZodEnum<["win", "forfeit", "abandoned"]>;

@@ -1,3 +1,4 @@
+import { EMPTY_ROOM_MS } from '../timers'
 import type { CreateResult } from '../match-object'
 
 /**
@@ -31,7 +32,7 @@ export interface LaunchResult {
   body: Record<string, unknown>
 }
 
-export const LAUNCH_EXPIRE_MS = 30 * 60 * 1000
+export const LAUNCH_EXPIRE_MS = EMPTY_ROOM_MS
 const CODE_ATTEMPTS = 20
 
 /** Pick a free code and create the room; 422 for invalid options, 503 when no code is free. */
