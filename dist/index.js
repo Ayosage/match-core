@@ -55,6 +55,7 @@ var EMPTIED_EXPIRE_MS = 10 * 6e4;
 var PILOT_GRACE_MS = 15e3;
 var HELLO_MS = 15e3;
 var MAX_SOCKETS = 64;
+var MAX_LINGERING = 2 * MAX_SOCKETS;
 var MAX_SOCKETS_PER_SEAT = 6;
 var GHOST_CHECK_MS = 5 * 6e4;
 var MAX_FRAME = 4096;
@@ -222,7 +223,7 @@ function createMatchObject(adapter) {
     async fetch(request) {
       if (request.headers.get("Upgrade") !== "websocket") return new Response("expected websocket", { status: 426 });
       if (this.getMeta() === null) return new Response("no such match", { status: 404 });
-      if (this.openSockets().length >= MAX_SOCKETS) return new Response("too many connections", { status: 429 });
+      if (this.openSockets().length >= MAX_SOCKETS || this.ctx.getWebSockets().length >= MAX_LINGERING) return new Response("too many connections", { status: 429 });
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
       this.ctx.acceptWebSocket(server);
@@ -248,7 +249,7 @@ function createMatchObject(adapter) {
       return typeof a?.seat === "number" && typeof a.token === "string" ? { seat: a.seat, token: a.token, at: a.at ?? 0 } : null;
     }
     sendToSeat(seat, msg) {
-      for (const ws of this.ctx.getWebSockets()) {
+      for (const ws of this.openSockets()) {
         if (this.attachment(ws)?.seat === seat) this.send(ws, msg);
       }
     }
@@ -256,7 +257,7 @@ function createMatchObject(adapter) {
       const lobby = this.lobby();
       if (!lobby) return;
       const people = lobby.phase === "waiting" ? this.people() : null;
-      for (const ws of this.ctx.getWebSockets()) {
+      for (const ws of this.openSockets()) {
         this.send(ws, { t: "lobby", ...lobby });
         if (people) this.send(ws, { t: "people", people });
       }
@@ -540,7 +541,7 @@ function createMatchObject(adapter) {
       if (adapter.isEnded(result)) {
         this.setMeta({ phase: "ended" });
         this.setDeadline("game", null);
-        for (const ws of this.ctx.getWebSockets()) this.send(ws, { t: "ended", reason: "win", winner: adapter.winner(result) });
+        for (const ws of this.openSockets()) this.send(ws, { t: "ended", reason: "win", winner: adapter.winner(result) });
         this.onEnded(result);
         return;
       }
@@ -662,7 +663,7 @@ function createMatchObject(adapter) {
       this.broadcastViews(events);
       if (adapter.isEnded(next)) {
         this.setMeta({ phase: "ended" });
-        for (const ws of this.ctx.getWebSockets()) this.send(ws, { t: "ended", reason: "win", winner: adapter.winner(next) });
+        for (const ws of this.openSockets()) this.send(ws, { t: "ended", reason: "win", winner: adapter.winner(next) });
         this.onEnded(next);
         return;
       }
@@ -930,7 +931,7 @@ function createMatchObject(adapter) {
       this.setDeadline("pilot", null);
       this.setDeadline("offer", null);
       this.setDeadline("game", null);
-      for (const ws of this.ctx.getWebSockets()) this.send(ws, { t: "ended", reason: "abandoned", winner: null });
+      for (const ws of this.openSockets()) this.send(ws, { t: "ended", reason: "abandoned", winner: null });
       this.setDeadline("webhook", Date.now());
       this.setDeadline("expiry", Date.now() + 24 * 60 * 6e4);
     }
