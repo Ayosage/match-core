@@ -1,6 +1,6 @@
 import {
   serverEnvelopeSchema
-} from "../chunk-7VKXMC5V.js";
+} from "../chunk-UP34Z6EL.js";
 
 // src/client/index.ts
 function httpOrigin(origin) {

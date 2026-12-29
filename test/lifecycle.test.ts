@@ -6,14 +6,17 @@ import { createRoom, Seat } from './ws'
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
 const stub = (code: string) => env.MATCH.getByName(code)
 
+/** Everyone at the table has pressed Ready: these tests are about what comes after. */
 async function table(code: string, n: number, extra: Record<string, unknown> = {}) {
   await createRoom(code, 4, 0, { roundMs: 60_000, ...extra })
   const seats: { s: Seat; seat: number; token: string }[] = []
   for (let i = 0; i < n; i++) {
     const s = await Seat.open(code)
     const w = await s.next('welcome')
+    s.send({ t: 'ready', ready: true })
     seats.push({ s, seat: w.seat, token: w.token })
   }
+  await wait(20)
   return seats
 }
 
@@ -100,6 +103,8 @@ describe('the waiting room', () => {
     const token = (await a.next('welcome')).token
     const b = await Seat.open('LIF6', { seatToken: 'two' })
     await b.next('welcome')
+    b.send({ t: 'ready', ready: true })
+    await wait(20)
     a.send({ t: 'start' })
     await a.next('snapshot')
     a.drop()

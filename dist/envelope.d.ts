@@ -49,6 +49,24 @@ declare const clientEnvelopeSchema: z.ZodDiscriminatedUnion<"t", [z.ZodObject<{
     t: "configure";
     players: number;
     bots: number;
+}>, z.ZodObject<{
+    t: z.ZodLiteral<"ready">;
+    ready: z.ZodBoolean;
+}, "strict", z.ZodTypeAny, {
+    t: "ready";
+    ready: boolean;
+}, {
+    t: "ready";
+    ready: boolean;
+}>, z.ZodObject<{
+    t: z.ZodLiteral<"remove">;
+    id: z.ZodString;
+}, "strict", z.ZodTypeAny, {
+    t: "remove";
+    id: string;
+}, {
+    t: "remove";
+    id: string;
 }>]>;
 type ClientEnvelope = z.infer<typeof clientEnvelopeSchema>;
 declare const lobbyPayloadSchema: z.ZodObject<{
@@ -111,6 +129,30 @@ declare const serverEnvelopeSchema: z.ZodDiscriminatedUnion<"t", [z.ZodObject<{
     targetPlayers: number;
     botCount: number;
     seatNames: string[];
+}>, z.ZodObject<{
+    t: z.ZodLiteral<"people">;
+    people: z.ZodArray<z.ZodObject<{
+        id: z.ZodString;
+        ready: z.ZodBoolean;
+    }, "strict", z.ZodTypeAny, {
+        ready: boolean;
+        id: string;
+    }, {
+        ready: boolean;
+        id: string;
+    }>, "many">;
+}, "strict", z.ZodTypeAny, {
+    t: "people";
+    people: {
+        ready: boolean;
+        id: string;
+    }[];
+}, {
+    t: "people";
+    people: {
+        ready: boolean;
+        id: string;
+    }[];
 }>, z.ZodObject<{
     t: z.ZodLiteral<"snapshot">;
     seq: z.ZodNumber;

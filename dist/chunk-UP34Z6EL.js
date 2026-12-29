@@ -13,7 +13,11 @@ var clientEnvelopeSchema = z.discriminatedUnion("t", [
   /** Host only, while waiting: start now; bots fill the empty seats. */
   z.object({ t: z.literal("start") }).strict(),
   /** Host only, while waiting: set the table size and how many seats bots take. */
-  z.object({ t: z.literal("configure"), players: z.number().int().min(2), bots: z.number().int().nonnegative() }).strict()
+  z.object({ t: z.literal("configure"), players: z.number().int().min(2), bots: z.number().int().nonnegative() }).strict(),
+  /** While waiting: I am ready, or not after all. */
+  z.object({ t: z.literal("ready"), ready: z.boolean() }).strict(),
+  /** Host only, while waiting: send somebody away. By id, because seat numbers move when people leave. */
+  z.object({ t: z.literal("remove"), id: z.string().min(1).max(64) }).strict()
 ]);
 var lobbyPayloadSchema = z.object({
   phase: z.enum(["waiting", "playing", "ended"]),
@@ -26,6 +30,11 @@ var lobbyPayloadSchema = z.object({
 var serverEnvelopeSchema = z.discriminatedUnion("t", [
   z.object({ t: z.literal("welcome"), seat: z.number().int().nonnegative(), token: z.string().min(1) }).strict(),
   lobbyPayloadSchema.extend({ t: z.literal("lobby") }).strict(),
+  /**
+   * While waiting, right after every lobby: who is ready, seat by seat. Its own
+   * message rather than a lobby field, so a page built before it skips it.
+   */
+  z.object({ t: z.literal("people"), people: z.array(z.object({ id: z.string().min(1), ready: z.boolean() }).strict()) }).strict(),
   z.object({
     t: z.literal("snapshot"),
     seq: z.number().int().nonnegative(),
@@ -45,4 +54,4 @@ export {
   lobbyPayloadSchema,
   serverEnvelopeSchema
 };
-//# sourceMappingURL=chunk-7VKXMC5V.js.map
+//# sourceMappingURL=chunk-UP34Z6EL.js.map

@@ -42,6 +42,12 @@ export interface MatchObjectApi<S> {
   /** A seated player's Start and table changes, after the size and flood limits: override these to add a house rule. */
   handleStart(seat: number): void
   handleConfigure(seat: number, players: number, bots: number): void
+  handleReady(seat: number, ready: boolean): void
+  handleRemove(seat: number, id: string): void
+  /** Whose Start it is. They never need to press Ready. */
+  hostSeat(): number
+  /** Tells the host who is not ready and returns true. Call it first in a handleStart that changes anything before super's. */
+  refuseUnready(): boolean
   sendToSeat(seat: number, msg: ServerEnvelope): void
   deadlinesForTest(): Deadlines | null
   stateForTest(): S | null
@@ -321,7 +327,64 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
     broadcastLobby(): void {
       const lobby = this.lobby()
       if (!lobby) return
-      for (const ws of this.ctx.getWebSockets()) this.send(ws, { t: 'lobby', ...lobby })
+      const people = lobby.phase === 'waiting' ? this.people() : null
+      for (const ws of this.ctx.getWebSockets()) {
+        this.send(ws, { t: 'lobby', ...lobby })
+        if (people) this.send(ws, { t: 'people', people })
+      }
+    }
+
+    // ---- ready ---------------------------------------------------------------
+
+    /** Seat by seat. The id is a sliver of the token: stable for the person, and no use for taking their seat. */
+    people(): { id: string; ready: boolean }[] {
+      return this.seats().map((s) => ({ id: s.token?.slice(0, 8) ?? `bot-${s.seat}`, ready: this.isReady(s) }))
+    }
+
+    isReady(s: SeatRow): boolean {
+      return s.kind === 'bot' || this.metaValue(`ready:${s.token}`) === '1'
+    }
+
+    hostSeat(): number {
+      return 0
+    }
+
+    /** Kept by token, so it survives a refresh and a change of seat. */
+    handleReady(seat: number, ready: boolean): void {
+      if (this.getMeta()?.phase !== 'waiting') return
+      const row = this.seats().find((s) => s.seat === seat)
+      if (!row?.token || this.isReady(row) === ready) return
+      this.setMeta({ [`ready:${row.token}`]: ready ? 1 : 0 })
+      this.broadcastLobby()
+    }
+
+    refuseUnready(): boolean {
+      const host = this.hostSeat()
+      // somebody who is away cannot press it, and must not hold up the rest
+      const slow = this.seats().filter((s) => s.connected === 1 && s.seat !== host && !this.isReady(s))
+      if (slow.length === 0) return false
+      const first = slow[0]!.seat
+      const who = slow.length > 1 ? `${slow.length} people are` : `${this.lobby()!.seatNames[first] || `Player ${first + 1}`} is`
+      this.sendToSeat(host, { t: 'error', code: 'NOT_READY', message: `${who} not ready yet. Wait for them, or remove them.` })
+      return true
+    }
+
+    handleRemove(seat: number, id: string): void {
+      if (seat !== this.hostSeat())
+        return this.sendToSeat(seat, { t: 'error', code: 'NOT_HOST', message: 'Only the host can remove someone.' })
+      if (this.getMeta()?.phase !== 'waiting')
+        return this.sendToSeat(seat, { t: 'error', code: 'NOT_WAITING', message: 'The match has already started.' })
+      const at = this.people().findIndex((p) => p.id === id)
+      const row = this.seats()[at]
+      if (!row?.token || row.seat === seat) return // they left first
+      const theirs = this.ctx.getWebSockets().filter((ws) => this.attachment(ws)?.token === row.token)
+      // Unseat the sockets first: anything still on its way from them must not act for whoever gets the number next.
+      for (const ws of theirs) ws.serializeAttachment({ since: Date.now() })
+      this.freeSeats([row.seat])
+      for (const ws of theirs) {
+        this.send(ws, { t: 'error', code: 'REMOVED', message: 'The host removed you from the room.' })
+        void this.drop(ws, 4001, 'removed')
+      }
     }
 
     async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer): Promise<void> {
@@ -343,6 +406,10 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
           return att ? this.handleStart(att.seat) : undefined
         case 'configure':
           return att ? this.handleConfigure(att.seat, env.data.players, env.data.bots) : undefined
+        case 'ready':
+          return att ? this.handleReady(att.seat, env.data.ready) : undefined
+        case 'remove':
+          return att ? this.handleRemove(att.seat, env.data.id) : undefined
         case 'intent':
           return att ? this.handleIntent(att.seat, env.data.intent) : undefined
       }
@@ -491,6 +558,8 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
       this.saveState(state, 0)
       this.syncGameDeadline(state)
       this.setMeta({ phase: 'playing' })
+      // a room that opens again asks again
+      this.ctx.storage.sql.exec("DELETE FROM meta WHERE k LIKE 'ready:%'")
       // whoever is away right now gets the same grace as someone who drops mid-match
       for (const s of this.seats()) if (s.connected === 0) this.setMeta({ [`droppedAt:${s.seat}`]: now })
       this.setDeadline('expiry', null)
@@ -507,6 +576,7 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
         return this.sendToSeat(seat, { t: 'error', code: 'NOT_HOST', message: 'Only the host can start the match.' })
       if (meta.phase !== 'waiting')
         return this.sendToSeat(seat, { t: 'error', code: 'NOT_WAITING', message: 'The match has already started.' })
+      if (this.refuseUnready()) return
       const humans = this.seats().length
       this.setMeta({ botCount: meta.targetPlayers - humans })
       try {

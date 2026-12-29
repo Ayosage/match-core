@@ -5,7 +5,7 @@ import {
   clientEnvelopeSchema,
   lobbyPayloadSchema,
   serverEnvelopeSchema
-} from "./chunk-7VKXMC5V.js";
+} from "./chunk-UP34Z6EL.js";
 
 // src/adapter.ts
 function isRuleError(x) {
@@ -245,7 +245,55 @@ function createMatchObject(adapter) {
     broadcastLobby() {
       const lobby = this.lobby();
       if (!lobby) return;
-      for (const ws of this.ctx.getWebSockets()) this.send(ws, { t: "lobby", ...lobby });
+      const people = lobby.phase === "waiting" ? this.people() : null;
+      for (const ws of this.ctx.getWebSockets()) {
+        this.send(ws, { t: "lobby", ...lobby });
+        if (people) this.send(ws, { t: "people", people });
+      }
+    }
+    // ---- ready ---------------------------------------------------------------
+    /** Seat by seat. The id is a sliver of the token: stable for the person, and no use for taking their seat. */
+    people() {
+      return this.seats().map((s) => ({ id: s.token?.slice(0, 8) ?? `bot-${s.seat}`, ready: this.isReady(s) }));
+    }
+    isReady(s) {
+      return s.kind === "bot" || this.metaValue(`ready:${s.token}`) === "1";
+    }
+    hostSeat() {
+      return 0;
+    }
+    /** Kept by token, so it survives a refresh and a change of seat. */
+    handleReady(seat, ready) {
+      if (this.getMeta()?.phase !== "waiting") return;
+      const row = this.seats().find((s) => s.seat === seat);
+      if (!row?.token || this.isReady(row) === ready) return;
+      this.setMeta({ [`ready:${row.token}`]: ready ? 1 : 0 });
+      this.broadcastLobby();
+    }
+    refuseUnready() {
+      const host = this.hostSeat();
+      const slow = this.seats().filter((s) => s.connected === 1 && s.seat !== host && !this.isReady(s));
+      if (slow.length === 0) return false;
+      const first = slow[0].seat;
+      const who = slow.length > 1 ? `${slow.length} people are` : `${this.lobby().seatNames[first] || `Player ${first + 1}`} is`;
+      this.sendToSeat(host, { t: "error", code: "NOT_READY", message: `${who} not ready yet. Wait for them, or remove them.` });
+      return true;
+    }
+    handleRemove(seat, id) {
+      if (seat !== this.hostSeat())
+        return this.sendToSeat(seat, { t: "error", code: "NOT_HOST", message: "Only the host can remove someone." });
+      if (this.getMeta()?.phase !== "waiting")
+        return this.sendToSeat(seat, { t: "error", code: "NOT_WAITING", message: "The match has already started." });
+      const at = this.people().findIndex((p) => p.id === id);
+      const row = this.seats()[at];
+      if (!row?.token || row.seat === seat) return;
+      const theirs = this.ctx.getWebSockets().filter((ws) => this.attachment(ws)?.token === row.token);
+      for (const ws of theirs) ws.serializeAttachment({ since: Date.now() });
+      this.freeSeats([row.seat]);
+      for (const ws of theirs) {
+        this.send(ws, { t: "error", code: "REMOVED", message: "The host removed you from the room." });
+        void this.drop(ws, 4001, "removed");
+      }
     }
     async webSocketMessage(ws, raw) {
       if ((typeof raw === "string" ? raw.length : raw.byteLength) > MAX_FRAME) return this.drop(ws, 1009, "message too large");
@@ -266,6 +314,10 @@ function createMatchObject(adapter) {
           return att ? this.handleStart(att.seat) : void 0;
         case "configure":
           return att ? this.handleConfigure(att.seat, env.data.players, env.data.bots) : void 0;
+        case "ready":
+          return att ? this.handleReady(att.seat, env.data.ready) : void 0;
+        case "remove":
+          return att ? this.handleRemove(att.seat, env.data.id) : void 0;
         case "intent":
           return att ? this.handleIntent(att.seat, env.data.intent) : void 0;
       }
@@ -396,6 +448,7 @@ function createMatchObject(adapter) {
       this.saveState(state, 0);
       this.syncGameDeadline(state);
       this.setMeta({ phase: "playing" });
+      this.ctx.storage.sql.exec("DELETE FROM meta WHERE k LIKE 'ready:%'");
       for (const s of this.seats()) if (s.connected === 0) this.setMeta({ [`droppedAt:${s.seat}`]: now });
       this.setDeadline("expiry", null);
       this.setDeadline("hold", null);
@@ -410,6 +463,7 @@ function createMatchObject(adapter) {
         return this.sendToSeat(seat, { t: "error", code: "NOT_HOST", message: "Only the host can start the match." });
       if (meta.phase !== "waiting")
         return this.sendToSeat(seat, { t: "error", code: "NOT_WAITING", message: "The match has already started." });
+      if (this.refuseUnready()) return;
       const humans = this.seats().length;
       this.setMeta({ botCount: meta.targetPlayers - humans });
       try {
