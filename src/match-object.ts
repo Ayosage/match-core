@@ -103,6 +103,8 @@ const PILOT_GRACE_MS = 15_000
 /** A connected socket has this long to say who it is. */
 const HELLO_MS = 15_000
 const MAX_SOCKETS = 64
+/** Counting the ones we closed too: a client that never answers the close must not pile them up. */
+const MAX_LINGERING = 2 * MAX_SOCKETS
 /** One person's tabs. Past this the oldest closes, so nobody can fill the room's sockets alone. */
 const MAX_SOCKETS_PER_SEAT = 6
 /** While playing: how often to look for people a restart lost without a close. */
@@ -308,7 +310,7 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
     async fetch(request: Request): Promise<Response> {
       if (request.headers.get('Upgrade') !== 'websocket') return new Response('expected websocket', { status: 426 })
       if (this.getMeta() === null) return new Response('no such match', { status: 404 })
-      if (this.openSockets().length >= MAX_SOCKETS) return new Response('too many connections', { status: 429 })
+      if (this.openSockets().length >= MAX_SOCKETS || this.ctx.getWebSockets().length >= MAX_LINGERING) return new Response('too many connections', { status: 429 })
       const pair = new WebSocketPair()
       const [client, server] = Object.values(pair) as [WebSocket, WebSocket]
       // Not yet a seat: hello assigns one and writes the attachment.
@@ -340,7 +342,7 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
     }
 
     sendToSeat(seat: number, msg: ServerEnvelope): void {
-      for (const ws of this.ctx.getWebSockets()) {
+      for (const ws of this.openSockets()) {
         if (this.attachment(ws)?.seat === seat) this.send(ws, msg)
       }
     }
@@ -349,7 +351,7 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
       const lobby = this.lobby()
       if (!lobby) return
       const people = lobby.phase === 'waiting' ? this.people() : null
-      for (const ws of this.ctx.getWebSockets()) {
+      for (const ws of this.openSockets()) {
         this.send(ws, { t: 'lobby', ...lobby })
         if (people) this.send(ws, { t: 'people', people })
       }
@@ -677,7 +679,7 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
       if (adapter.isEnded(result)) {
         this.setMeta({ phase: 'ended' })
         this.setDeadline('game', null)
-        for (const ws of this.ctx.getWebSockets()) this.send(ws, { t: 'ended', reason: 'win', winner: adapter.winner(result) })
+        for (const ws of this.openSockets()) this.send(ws, { t: 'ended', reason: 'win', winner: adapter.winner(result) })
         this.onEnded(result)
         return
       }
@@ -815,7 +817,7 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
       this.broadcastViews(events)
       if (adapter.isEnded(next)) {
         this.setMeta({ phase: 'ended' })
-        for (const ws of this.ctx.getWebSockets()) this.send(ws, { t: 'ended', reason: 'win', winner: adapter.winner(next) })
+        for (const ws of this.openSockets()) this.send(ws, { t: 'ended', reason: 'win', winner: adapter.winner(next) })
         this.onEnded(next)
         return
       }
@@ -1111,7 +1113,7 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
       this.setDeadline('pilot', null)
       this.setDeadline('offer', null)
       this.setDeadline('game', null)
-      for (const ws of this.ctx.getWebSockets()) this.send(ws, { t: 'ended', reason: 'abandoned', winner: null })
+      for (const ws of this.openSockets()) this.send(ws, { t: 'ended', reason: 'abandoned', winner: null })
       this.setDeadline('webhook', Date.now())
       this.setDeadline('expiry', Date.now() + 24 * 60 * 60_000)
     }

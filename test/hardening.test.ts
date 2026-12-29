@@ -136,6 +136,19 @@ describe('limits', () => {
     expect((await lobby('HRD7')).connected).toEqual([true, true])
   })
 
+  it('refuses more once closed sockets have piled up, however few are open', async () => {
+    await createRoom('HRDB', 4, 0)
+    await sit('HRDB', { displayName: 'Ana' })
+    const status = await runInDurableObject(stub('HRDB'), async (o, ctx) => {
+      const lingering = Array.from({ length: 128 }, () => ({ readyState: 2, deserializeAttachment: () => null }) as unknown as WebSocket)
+      const spy = vi.spyOn(ctx, 'getWebSockets').mockReturnValue(lingering)
+      const res = await o.fetch(new Request('https://x/ws', { headers: { Upgrade: 'websocket' } }))
+      spy.mockRestore()
+      return res.status
+    })
+    expect(status).toBe(429)
+  })
+
   it('takes control characters out of a name, and leaves emoji alone', async () => {
     await createRoom('HRD8', 4, 0)
     await sit('HRD8', { displayName: 'A\u0000na\u0007 👩‍🚀' })
