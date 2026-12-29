@@ -174,6 +174,21 @@ describe('a result', () => {
   })
 })
 
+describe('a room whose last result is still being sent', () => {
+  it('stays until it has gone', async () => {
+    await stub('RPT2').create({ players: 2, bots: 0, clientOrigin: 'x', callback: { url: 'http://localhost:1/results', token: 'cb' } })
+    await runInDurableObject(stub('RPT2'), async (o) => {
+      const inner = o as unknown as { setDeadline(k: string, at: number | null): void; fireExpiry(): Promise<void>; lobby(): unknown }
+      inner.setDeadline('webhook', Date.now() + 60_000)
+      await inner.fireExpiry()
+      expect(inner.lobby()).not.toBeNull()
+      inner.setDeadline('webhook', null)
+      await inner.fireExpiry()
+      expect(inner.lobby()).toBeNull()
+    })
+  })
+})
+
 describe('which personal links are seated', () => {
   it('is told to the launcher and to nobody else', async () => {
     await createRoom('HRD9', 4, 0)

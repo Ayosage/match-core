@@ -52,6 +52,8 @@ export interface MatchObjectApi<S> {
   socketsPerSeat(): number
   /** Tells the host why the game cannot start yet and returns true. Call it first in a handleStart that changes anything before super's. */
   refuseUnready(): boolean
+  /** The part of refuseUnready about a launched room whose host has not arrived. A game that starts some other way calls it itself. */
+  refuseHostless(): boolean
   /** What whoever launched it hears about a finished match. `abandoned` closes it with no winner, and null says nothing. */
   reportAs(state: S): 'completed' | 'abandoned' | null
   sendToSeat(seat: number, msg: ServerEnvelope): void
@@ -383,17 +385,20 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
       this.broadcastLobby()
     }
 
+    refuseHostless(): boolean {
+      if (this.hostChair() === 0) return false
+      const name = this.metaValue('hostDisplayName') || 'The person who opened this game'
+      this.sendToSeat(this.hostSeat(), { t: 'error', code: 'HOST_AWAY', message: `${name} opened this game and is not here yet. If they do not come within five minutes, you can start it.` })
+      return true
+    }
+
     refuseUnready(): boolean {
       // a restart can lose a close, and nobody should wait for a seat with no one in it
       const before = this.seats().filter((s) => s.connected === 1).length
       this.reconcileSeats()
       if (this.seats().filter((s) => s.connected === 1).length !== before) this.broadcastLobby()
+      if (this.refuseHostless()) return true
       const host = this.hostSeat()
-      if (this.hostChair() === 1) {
-        const name = this.metaValue('hostDisplayName') || 'The person who opened this game'
-        this.sendToSeat(host, { t: 'error', code: 'HOST_AWAY', message: `${name} opened this game and is not here yet. If they do not come within five minutes, you can start it.` })
-        return true
-      }
       // somebody who is away cannot press it, and must not hold up the rest
       const slow = this.seats().filter((s) => s.connected === 1 && s.seat !== host && !this.isReady(s))
       if (slow.length === 0) return false
@@ -741,16 +746,23 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
       return { ...(typeof mem === 'object' && mem !== null ? (mem as object) : {}), offerDeadlineHit }
     }
 
-    /** First seat with no human that the game is waiting on, and its kind. */
+    /** First seat with no human that the game is waiting on, and its kind. Of several people who are away, the one gone longest. */
     nextDrivenSeat(state: S): { seat: number; kind: DriveKind } | null {
+      let away: { seat: number; since: number } | null = null
       for (const row of this.seats()) {
         if (row.kind === 'human' && row.connected === 1) continue
         const kind: DriveKind = row.kind === 'bot' ? 'bot' : 'pilot'
         // The probe rng only asks "is anything pending?"; the real rng is used when the alarm fires.
         const probe = adapter.drive(state, row.seat, kind, { next: () => 0 }, this.driveMemory(row.seat))
-        if (probe.intent !== null) return { seat: row.seat, kind }
+        if (probe.intent === null) continue
+        if (kind === 'bot') {
+          if (away) break
+          return { seat: row.seat, kind }
+        }
+        const since = Number(this.metaValue(`droppedAt:${row.seat}`) || 0)
+        if (!away || since < away.since) away = { seat: row.seat, since }
       }
-      return null
+      return away && { seat: away.seat, kind: 'pilot' }
     }
 
     /** Arm (or clear) the pilot deadline for the next driven seat. Replaces the Colyseus room's schedulePilot. */
@@ -1076,17 +1088,24 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
       this.setDeadline('abandon', null)
       const meta = this.getMeta()!
       let state = this.loadState()
+      let told = false
       if (meta.phase === 'playing' && state && adapter.resume && this.deadlines().game === null) {
         state = adapter.resume(state, Date.now())
         this.saveState(state, meta.seq)
         this.syncGameDeadline(state)
       }
       if (meta.phase === 'playing' && state && adapter.returned) {
-        state = adapter.returned(state, seat)
-        this.saveState(state, meta.seq)
+        const next = adapter.returned(state, seat)
+        // everybody saw them go, so everybody hears that they are back
+        told = JSON.stringify(next) !== JSON.stringify(state)
+        state = next
+        if (told) {
+          this.saveState(state, meta.seq + 1)
+          this.broadcastViews()
+        }
       }
       if (meta.phase !== 'waiting' && state) {
-        this.sendToSeat(seat, { t: 'snapshot', seq: meta.seq, view: adapter.view(state, seat) })
+        if (!told) this.sendToSeat(seat, { t: 'snapshot', seq: meta.seq, view: adapter.view(state, seat) })
         if (meta.phase === 'ended') {
           const reason = this.metaValue('resultStatus') === 'abandoned' ? 'abandoned' : 'win'
           this.sendToSeat(seat, { t: 'ended', reason, winner: adapter.winner(state) })
@@ -1118,7 +1137,7 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
       this.setDeadline('offer', null)
       this.setDeadline('game', null)
       for (const ws of this.openSockets()) this.send(ws, { t: 'ended', reason: 'abandoned', winner: null })
-      this.queueReport('abandoned')
+      if (this.reportAs(state)) this.queueReport('abandoned')
       this.setDeadline('expiry', Date.now() + 24 * 60 * 60_000)
     }
 
@@ -1140,6 +1159,9 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
         // someone may still be on their way back; when their hold runs out, freeSeats sets the next expiry
         const held = Math.max(0, ...this.seats().map((s) => Number(this.metaValue(`heldUntil:${s.token}`) || 0)))
         if (held > Date.now()) return this.setDeadline('expiry', held + 30_000)
+        // the last match's result is still being sent, and would go with the room
+        const report = this.deadlines().webhook
+        if (report !== null) return this.setDeadline('expiry', Math.max(report, Date.now()) + 1_000)
       }
       for (const ws of this.ctx.getWebSockets()) {
         try {

@@ -159,6 +159,8 @@ interface MatchObjectApi<S> {
     socketsPerSeat(): number;
     /** Tells the host why the game cannot start yet and returns true. Call it first in a handleStart that changes anything before super's. */
     refuseUnready(): boolean;
+    /** The part of refuseUnready about a launched room whose host has not arrived. A game that starts some other way calls it itself. */
+    refuseHostless(): boolean;
     /** What whoever launched it hears about a finished match. `abandoned` closes it with no winner, and null says nothing. */
     reportAs(state: S): 'completed' | 'abandoned' | null;
     sendToSeat(seat: number, msg: ServerEnvelope): void;

@@ -114,21 +114,21 @@ declare const serverEnvelopeSchema: z.ZodDiscriminatedUnion<"t", [z.ZodObject<{
 } & {
     t: z.ZodLiteral<"lobby">;
 }, "strict", z.ZodTypeAny, {
+    t: "lobby";
     phase: "waiting" | "playing" | "ended";
     seats: string[];
     connected: boolean[];
     targetPlayers: number;
     botCount: number;
     seatNames: string[];
-    t: "lobby";
 }, {
+    t: "lobby";
     phase: "waiting" | "playing" | "ended";
     seats: string[];
     connected: boolean[];
     targetPlayers: number;
     botCount: number;
     seatNames: string[];
-    t: "lobby";
 }>, z.ZodObject<{
     t: z.ZodLiteral<"people">;
     people: z.ZodArray<z.ZodObject<{
@@ -173,13 +173,13 @@ declare const serverEnvelopeSchema: z.ZodDiscriminatedUnion<"t", [z.ZodObject<{
     code: z.ZodString;
     message: z.ZodString;
 }, "strict", z.ZodTypeAny, {
+    t: "error";
     code: string;
     message: string;
-    t: "error";
 }, {
+    t: "error";
     code: string;
     message: string;
-    t: "error";
 }>, z.ZodObject<{
     t: z.ZodLiteral<"ended">;
     reason: z.ZodEnum<["win", "forfeit", "abandoned"]>;
