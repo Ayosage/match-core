@@ -96,6 +96,37 @@ describe('a launched room', () => {
   })
 })
 
+describe('who is host', () => {
+  const launchFor = (code: string, launchExpireMs: number) =>
+    stub(code).create({ players: 4, bots: 0, launched: true, clientOrigin: 'http://localhost:5173', host: { seatToken: 'st_host', displayName: 'Ana' }, knobs: { launchExpireMs } })
+
+  it('is the next person once the launcher has not come in time, and stays them', async () => {
+    await launchFor('HST1', 200)
+    const all = []
+    for (const displayName of ['Theo', 'Bea', 'Kit']) all.push(await sit('HST1', { displayName }))
+    expect((await (await Seat.open('HST1', { displayName: 'Lou' })).next('error')).code).toBe('FULL')
+    await new Promise((r) => setTimeout(r, 250))
+    all[2]!.s.close()
+    await until(async () => expect((await lobby('HST1')).seats).toHaveLength(2))
+    await sit('HST1', { displayName: 'Lou' })
+    await sit('HST1', { seatToken: 'st_host' })
+    expect((await lobby('HST1')).seatNames).toEqual(['Theo', 'Bea', 'Lou', 'Ana'])
+  })
+
+  it('passes to the next person when the host leaves, or drops and does not come back', async () => {
+    await createRoom('HST2', 4, 0, { seatHoldMs: 100 })
+    const a = await sit('HST2', { displayName: 'Ana' })
+    const b = await sit('HST2', { displayName: 'Theo' })
+    const c = await sit('HST2', { displayName: 'Bea' })
+    a.s.drop()
+    await until(async () => expect((await lobby('HST2')).seatNames).toEqual(['Theo', 'Bea']))
+    b.s.close()
+    await until(async () => expect((await lobby('HST2')).seatNames).toEqual(['Bea']))
+    c.s.send({ t: 'configure', players: 3, bots: 0 })
+    await until(async () => expect((await lobby('HST2')).targetPlayers).toBe(3))
+  })
+})
+
 describe('which personal links are seated', () => {
   it('is told to the launcher and to nobody else', async () => {
     await createRoom('HRD9', 4, 0)

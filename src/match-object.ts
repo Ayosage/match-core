@@ -2,7 +2,7 @@ import { DurableObject } from 'cloudflare:workers'
 import { clientEnvelopeSchema, type LobbyPayload, type ServerEnvelope } from './envelope'
 import { isRuleError, type DriveKind, type GameAdapter, type Rng } from './adapter'
 import { intentRng, secureRng } from './rng'
-import { NO_DEADLINES, dueKeys, earliest, type Deadlines } from './timers'
+import { EMPTY_ROOM_MS, NO_DEADLINES, dueKeys, earliest, type Deadlines } from './timers'
 
 export interface CreateOptions {
   players: number
@@ -93,12 +93,8 @@ interface Attachment {
   at: number
 }
 
-/** A waiting room nobody is in goes away after this. */
-const UNSTARTED_EXPIRE_MS = 30 * 60_000
 /** A waiting seat survives a refresh or a phone switching apps for this long. */
 const SEAT_HOLD_MS = 60_000
-/** The last person lost their connection rather than leaving: the code they shared should still work when they are back. */
-const EMPTIED_EXPIRE_MS = 10 * 60_000
 const PILOT_GRACE_MS = 15_000
 /** A connected socket has this long to say who it is. */
 const HELLO_MS = 15_000
@@ -280,7 +276,7 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
         hostSeatToken: opts.host?.seatToken ?? null,
         hostDisplayName: opts.host?.displayName ?? null,
       })
-      this.setDeadline('expiry', now + this.knobMs(opts.launched ? 'launchExpireMs' : 'openExpireMs', UNSTARTED_EXPIRE_MS))
+      this.setDeadline('expiry', now + this.knobMs(opts.launched ? 'launchExpireMs' : 'openExpireMs', EMPTY_ROOM_MS))
       this.armAlarm()
       return { status: 'created' }
     }
@@ -486,7 +482,9 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
       const humansWanted = meta.targetPlayers - meta.botCount
       const hostToken = this.metaValue('hostSeatToken')
       const isHost = !!hostToken && hello.seatToken === hostToken
-      const kept = isHost ? 0 : this.hostChair()
+      // once somebody else has become host, arriving late or coming back does not take it from them
+      const chair = this.hostChair()
+      const kept = isHost ? 0 : chair
       if (seats.filter((s) => s.kind === 'human').length + kept >= humansWanted)
         return this.send(ws, { t: 'error', code: 'FULL', message: 'match is full' })
       if (isHost) this.setMeta({ hostCame: 1 })
@@ -503,7 +501,7 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
         hello.seatToken ?? null,
         displayName,
       )
-      if (isHost && seat !== 0) {
+      if (isHost && chair === 1 && seat !== 0) {
         // The launcher's host owns seat 0: swap with whoever sat there and tell them their new seat.
         this.ctx.storage.sql.exec('UPDATE seats SET seat = -1 WHERE seat = 0')
         this.ctx.storage.sql.exec('UPDATE seats SET seat = 0 WHERE seat = ?', seat)
@@ -525,7 +523,7 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
     hostChair(): number {
       const token = this.metaValue('hostSeatToken')
       if (!token || this.metaValue('hostCame') === '1') return 0
-      if (!this.seats().some((s) => s.seatToken === token)) return 1
+      if (!this.seats().some((s) => s.seatToken === token)) return Date.now() < this.getMeta()!.createdAt + this.knobMs('launchExpireMs', EMPTY_ROOM_MS) ? 1 : 0
       this.setMeta({ hostCame: 1 }) // sat down before this was being written
       return 0
     }
@@ -566,7 +564,7 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
       // Somebody is here: push the empty-room timer out, but keep one, since a restart can lose a
       // socket without a close event. fireExpiry looks again (an ended match keeps its own timer).
       if (this.getMeta()?.phase === 'waiting') {
-        this.setDeadline('expiry', Date.now() + this.knobMs('openExpireMs', UNSTARTED_EXPIRE_MS))
+        this.setDeadline('expiry', Date.now() + this.knobMs('openExpireMs', EMPTY_ROOM_MS))
         this.armAlarm()
       }
       this.send(ws, { t: 'welcome', seat, token })
@@ -1027,10 +1025,8 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
       }
       this.broadcastLobby()
       if (rest.length === 0) {
-        // An empty ad-hoc room goes away soon (sooner when its last player pressed Leave); a launched one keeps the invite window it was created with.
-        const meta = this.getMeta()!
-        const invite = meta.launched === 1 ? meta.createdAt + this.knobMs('launchExpireMs', UNSTARTED_EXPIRE_MS) : 0
-        this.setDeadline('expiry', Math.max(invite, Date.now() + emptyMs))
+        // soon when its last player pressed Leave, later when they only lost the connection or others were invited
+        this.setDeadline('expiry', Date.now() + (this.getMeta()!.launched === 1 ? EMPTY_ROOM_MS : emptyMs))
         this.armAlarm()
       }
     }
@@ -1048,7 +1044,7 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
         else next = next === null ? until : Math.min(next, until)
       }
       if (next !== null) this.setDeadline('hold', next)
-      if (gone.length > 0) this.freeSeats(gone, EMPTIED_EXPIRE_MS)
+      if (gone.length > 0) this.freeSeats(gone, EMPTY_ROOM_MS)
     }
 
     /** Sockets that never said who they are. */
@@ -1130,7 +1126,7 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
       if (meta.phase === 'waiting') {
         this.reconcileSeats()
         if (this.humansConnected() > 0) {
-          this.setDeadline('expiry', Date.now() + this.knobMs('openExpireMs', UNSTARTED_EXPIRE_MS))
+          this.setDeadline('expiry', Date.now() + this.knobMs('openExpireMs', EMPTY_ROOM_MS))
           return
         }
         // someone may still be on their way back; when their hold runs out, freeSeats sets the next expiry

@@ -18,3 +18,6 @@ export function earliest(d: Deadlines): number | null {
 export function dueKeys(d: Deadlines, now: number): TimerKey[] {
   return TIMER_KEYS.filter((k) => d[k] !== null && d[k]! <= now).sort((a, b) => d[a]! - d[b]!)
 }
+
+/** A waiting room nobody is in goes away after this, and a host who has not arrived by then has lost their chair. */
+export const EMPTY_ROOM_MS = 5 * 60_000

@@ -98,6 +98,8 @@ declare const NO_DEADLINES: Deadlines;
 declare function earliest(d: Deadlines): number | null;
 /** Keys whose deadline is at or before `now`, soonest first. */
 declare function dueKeys(d: Deadlines, now: number): TimerKey[];
+/** A waiting room nobody is in goes away after this, and a host who has not arrived by then has lost their chair. */
+declare const EMPTY_ROOM_MS: number;
 
 interface CreateOptions {
     players: number;
@@ -166,4 +168,4 @@ interface MatchObjectApi<S> {
 type MatchObjectClass<S> = new (ctx: DurableObjectState, env: MatchEnv) => MatchObjectApi<S> & DurableObject<MatchEnv>;
 declare function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>): MatchObjectClass<S>;
 
-export { type CreateOptions as C, type Deadlines as D, type GameAdapter as G, type MatchEnv as M, NO_DEADLINES as N, type Placement as P, type Rng as R, TIMER_KEYS as T, type CreateResult as a, type DriveKind as b, type MatchObjectApi as c, type MatchObjectClass as d, type RuleError as e, type TimerKey as f, createMatchObject as g, dueKeys as h, earliest as i, isRuleError as j };
+export { type CreateOptions as C, type Deadlines as D, EMPTY_ROOM_MS as E, type GameAdapter as G, type MatchEnv as M, NO_DEADLINES as N, type Placement as P, type Rng as R, TIMER_KEYS as T, type CreateResult as a, type DriveKind as b, type MatchObjectApi as c, type MatchObjectClass as d, type RuleError as e, type TimerKey as f, createMatchObject as g, dueKeys as h, earliest as i, isRuleError as j };

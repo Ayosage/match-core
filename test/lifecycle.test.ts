@@ -89,7 +89,7 @@ describe('the waiting room', () => {
     a!.s.drop()
     await wait(40)
     await runDurableObjectAlarm(stub('LIFI'))
-    expect((await stub('LIFI').deadlinesForTest())!.expiry! - Date.now()).toBeGreaterThan(5 * 60_000)
+    expect((await stub('LIFI').deadlinesForTest())!.expiry! - Date.now()).toBeGreaterThan(4 * 60_000)
   })
 
   it('a room nobody joins expires', async () => {

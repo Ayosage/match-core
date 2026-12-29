@@ -1,6 +1,11 @@
 import {
+  EMPTY_ROOM_MS,
+  NO_DEADLINES,
+  TIMER_KEYS,
+  dueKeys,
+  earliest,
   randomCode
-} from "./chunk-WURP3JNE.js";
+} from "./chunk-L65STPAT.js";
 import {
   clientEnvelopeSchema,
   lobbyPayloadSchema,
@@ -10,21 +15,6 @@ import {
 // src/adapter.ts
 function isRuleError(x) {
   return typeof x === "object" && x !== null && "code" in x && "message" in x && !("turn" in x);
-}
-
-// src/timers.ts
-var TIMER_KEYS = ["pilot", "offer", "abandon", "expiry", "webhook", "game", "hold", "hello"];
-var NO_DEADLINES = { pilot: null, offer: null, abandon: null, expiry: null, webhook: null, game: null, hold: null, hello: null };
-function earliest(d) {
-  let best = null;
-  for (const k of TIMER_KEYS) {
-    const v = d[k];
-    if (v !== null && (best === null || v < best)) best = v;
-  }
-  return best;
-}
-function dueKeys(d, now) {
-  return TIMER_KEYS.filter((k) => d[k] !== null && d[k] <= now).sort((a, b) => d[a] - d[b]);
 }
 
 // src/rng.ts
@@ -49,9 +39,7 @@ var secureRng = {
 
 // src/match-object.ts
 import { DurableObject } from "cloudflare:workers";
-var UNSTARTED_EXPIRE_MS = 30 * 6e4;
 var SEAT_HOLD_MS = 6e4;
-var EMPTIED_EXPIRE_MS = 10 * 6e4;
 var PILOT_GRACE_MS = 15e3;
 var HELLO_MS = 15e3;
 var MAX_SOCKETS = 64;
@@ -197,7 +185,7 @@ function createMatchObject(adapter) {
         hostSeatToken: opts.host?.seatToken ?? null,
         hostDisplayName: opts.host?.displayName ?? null
       });
-      this.setDeadline("expiry", now + this.knobMs(opts.launched ? "launchExpireMs" : "openExpireMs", UNSTARTED_EXPIRE_MS));
+      this.setDeadline("expiry", now + this.knobMs(opts.launched ? "launchExpireMs" : "openExpireMs", EMPTY_ROOM_MS));
       this.armAlarm();
       return { status: "created" };
     }
@@ -372,7 +360,8 @@ function createMatchObject(adapter) {
       const humansWanted = meta.targetPlayers - meta.botCount;
       const hostToken = this.metaValue("hostSeatToken");
       const isHost = !!hostToken && hello.seatToken === hostToken;
-      const kept = isHost ? 0 : this.hostChair();
+      const chair = this.hostChair();
+      const kept = isHost ? 0 : chair;
       if (seats.filter((s) => s.kind === "human").length + kept >= humansWanted)
         return this.send(ws, { t: "error", code: "FULL", message: "match is full" });
       if (isHost) this.setMeta({ hostCame: 1 });
@@ -388,7 +377,7 @@ function createMatchObject(adapter) {
         hello.seatToken ?? null,
         displayName
       );
-      if (isHost && seat !== 0) {
+      if (isHost && chair === 1 && seat !== 0) {
         this.ctx.storage.sql.exec("UPDATE seats SET seat = -1 WHERE seat = 0");
         this.ctx.storage.sql.exec("UPDATE seats SET seat = 0 WHERE seat = ?", seat);
         this.ctx.storage.sql.exec("UPDATE seats SET seat = ? WHERE seat = -1", seat);
@@ -407,7 +396,7 @@ function createMatchObject(adapter) {
     hostChair() {
       const token = this.metaValue("hostSeatToken");
       if (!token || this.metaValue("hostCame") === "1") return 0;
-      if (!this.seats().some((s) => s.seatToken === token)) return 1;
+      if (!this.seats().some((s) => s.seatToken === token)) return Date.now() < this.getMeta().createdAt + this.knobMs("launchExpireMs", EMPTY_ROOM_MS) ? 1 : 0;
       this.setMeta({ hostCame: 1 });
       return 0;
     }
@@ -441,7 +430,7 @@ function createMatchObject(adapter) {
       this.ctx.storage.sql.exec("UPDATE seats SET connected = 1 WHERE seat = ?", seat);
       this.setMeta({ [`droppedAt:${seat}`]: null });
       if (this.getMeta()?.phase === "waiting") {
-        this.setDeadline("expiry", Date.now() + this.knobMs("openExpireMs", UNSTARTED_EXPIRE_MS));
+        this.setDeadline("expiry", Date.now() + this.knobMs("openExpireMs", EMPTY_ROOM_MS));
         this.armAlarm();
       }
       this.send(ws, { t: "welcome", seat, token });
@@ -853,9 +842,7 @@ function createMatchObject(adapter) {
       }
       this.broadcastLobby();
       if (rest.length === 0) {
-        const meta = this.getMeta();
-        const invite = meta.launched === 1 ? meta.createdAt + this.knobMs("launchExpireMs", UNSTARTED_EXPIRE_MS) : 0;
-        this.setDeadline("expiry", Math.max(invite, Date.now() + emptyMs));
+        this.setDeadline("expiry", Date.now() + (this.getMeta().launched === 1 ? EMPTY_ROOM_MS : emptyMs));
         this.armAlarm();
       }
     }
@@ -872,7 +859,7 @@ function createMatchObject(adapter) {
         else next = next === null ? until : Math.min(next, until);
       }
       if (next !== null) this.setDeadline("hold", next);
-      if (gone.length > 0) this.freeSeats(gone, EMPTIED_EXPIRE_MS);
+      if (gone.length > 0) this.freeSeats(gone, EMPTY_ROOM_MS);
     }
     /** Sockets that never said who they are. */
     fireHello() {
@@ -945,7 +932,7 @@ function createMatchObject(adapter) {
       if (meta.phase === "waiting") {
         this.reconcileSeats();
         if (this.humansConnected() > 0) {
-          this.setDeadline("expiry", Date.now() + this.knobMs("openExpireMs", UNSTARTED_EXPIRE_MS));
+          this.setDeadline("expiry", Date.now() + this.knobMs("openExpireMs", EMPTY_ROOM_MS));
           return;
         }
         const held = Math.max(0, ...this.seats().map((s) => Number(this.metaValue(`heldUntil:${s.token}`) || 0)));
@@ -1003,6 +990,7 @@ function createMatchObject(adapter) {
   };
 }
 export {
+  EMPTY_ROOM_MS,
   NO_DEADLINES,
   TIMER_KEYS,
   clientEnvelopeSchema,
