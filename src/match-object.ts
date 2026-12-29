@@ -50,8 +50,10 @@ export interface MatchObjectApi<S> {
   hostSeat(): number
   /** How many open tabs one person may have. The oldest closes to make room. */
   socketsPerSeat(): number
-  /** Tells the host who is not ready and returns true. Call it first in a handleStart that changes anything before super's. */
+  /** Tells the host why the game cannot start yet and returns true. Call it first in a handleStart that changes anything before super's. */
   refuseUnready(): boolean
+  /** What whoever launched it hears about a finished match. `abandoned` closes it with no winner, and null says nothing. */
+  reportAs(state: S): 'completed' | 'abandoned' | null
   sendToSeat(seat: number, msg: ServerEnvelope): void
   deadlinesForTest(): Deadlines | null
   stateForTest(): S | null
@@ -387,6 +389,11 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
       this.reconcileSeats()
       if (this.seats().filter((s) => s.connected === 1).length !== before) this.broadcastLobby()
       const host = this.hostSeat()
+      if (this.hostChair() === 1) {
+        const name = this.metaValue('hostDisplayName') || 'The person who opened this game'
+        this.sendToSeat(host, { t: 'error', code: 'HOST_AWAY', message: `${name} opened this game and is not here yet. If they do not come within five minutes, you can start it.` })
+        return true
+      }
       // somebody who is away cannot press it, and must not hold up the rest
       const slow = this.seats().filter((s) => s.connected === 1 && s.seat !== host && !this.isReady(s))
       if (slow.length === 0) return false
@@ -1094,7 +1101,8 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
       this.setDeadline('abandon', null)
       this.setDeadline('game', null)
       this.setMeta({ resultStatus: 'completed', resultJson: JSON.stringify(adapter.result(state)) })
-      this.setDeadline('webhook', Date.now())
+      const status = this.reportAs(state)
+      if (status) this.queueReport(status)
       // ended rooms delete their storage a day later
       this.setDeadline('expiry', Date.now() + 24 * 60 * 60_000)
       this.armAlarm()
@@ -1110,7 +1118,7 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
       this.setDeadline('offer', null)
       this.setDeadline('game', null)
       for (const ws of this.openSockets()) this.send(ws, { t: 'ended', reason: 'abandoned', winner: null })
-      this.setDeadline('webhook', Date.now())
+      this.queueReport('abandoned')
       this.setDeadline('expiry', Date.now() + 24 * 60 * 60_000)
     }
 
@@ -1148,13 +1156,22 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
       this.schema = false
     }
 
-    async fireWebhook(): Promise<void> {
-      const meta = this.getMeta()
-      if (!meta || !meta.callbackUrl || !meta.callbackToken) {
-        this.setDeadline('webhook', null)
-        return
-      }
-      const status = this.metaValue('resultStatus') ?? 'completed'
+    reportAs(_state: S): 'completed' | 'abandoned' | null {
+      return 'completed'
+    }
+
+    /**
+     * The result is written down whole, with the names in it, because the room may
+     * open again while it is still being sent. One already on its way goes first,
+     * and a later one gives way to it.
+     */
+    queueReport(status: string): void {
+      if (this.metaValue('report') && this.deadlines().webhook !== null) return
+      this.setMeta({ report: this.reportBody(status), webhookAttempts: 0 })
+      this.setDeadline('webhook', Date.now())
+    }
+
+    reportBody(status: string): string {
       const placements = JSON.parse(this.metaValue('resultJson') ?? '[]') as {
         seat: number
         placement: number
@@ -1162,7 +1179,7 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
         stats: Record<string, unknown>
       }[]
       const seats = this.seats()
-      const body = {
+      return JSON.stringify({
         code: this.ctx.id.name ?? null,
         status,
         seats: placements.map((p) => {
@@ -1175,14 +1192,24 @@ export function createMatchObject<S, I, V, E>(adapter: GameAdapter<S, I, V, E>):
             stats: p.stats,
           }
         }),
+      })
+    }
+
+    async fireWebhook(): Promise<void> {
+      const meta = this.getMeta()
+      if (!meta || !meta.callbackUrl || !meta.callbackToken) {
+        this.setDeadline('webhook', null)
+        return
       }
+      // a match that ended before reports were written down has none
+      const body = this.metaValue('report') ?? this.reportBody(this.metaValue('resultStatus') ?? 'completed')
       const attempt = Number(this.metaValue('webhookAttempts') ?? '0') + 1
       let ok = false
       try {
         const res = await fetch(meta.callbackUrl, {
           method: 'POST',
           headers: { authorization: `Bearer ${meta.callbackToken}`, 'content-type': 'application/json' },
-          body: JSON.stringify(body),
+          body,
         })
         ok = res.ok
       } catch {

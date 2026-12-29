@@ -157,8 +157,10 @@ interface MatchObjectApi<S> {
     hostSeat(): number;
     /** How many open tabs one person may have. The oldest closes to make room. */
     socketsPerSeat(): number;
-    /** Tells the host who is not ready and returns true. Call it first in a handleStart that changes anything before super's. */
+    /** Tells the host why the game cannot start yet and returns true. Call it first in a handleStart that changes anything before super's. */
     refuseUnready(): boolean;
+    /** What whoever launched it hears about a finished match. `abandoned` closes it with no winner, and null says nothing. */
+    reportAs(state: S): 'completed' | 'abandoned' | null;
     sendToSeat(seat: number, msg: ServerEnvelope): void;
     deadlinesForTest(): Deadlines | null;
     stateForTest(): S | null;

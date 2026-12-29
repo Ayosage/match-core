@@ -277,6 +277,11 @@ function createMatchObject(adapter) {
       this.reconcileSeats();
       if (this.seats().filter((s) => s.connected === 1).length !== before) this.broadcastLobby();
       const host = this.hostSeat();
+      if (this.hostChair() === 1) {
+        const name = this.metaValue("hostDisplayName") || "The person who opened this game";
+        this.sendToSeat(host, { t: "error", code: "HOST_AWAY", message: `${name} opened this game and is not here yet. If they do not come within five minutes, you can start it.` });
+        return true;
+      }
       const slow = this.seats().filter((s) => s.connected === 1 && s.seat !== host && !this.isReady(s));
       if (slow.length === 0) return false;
       const first = slow[0].seat;
@@ -905,7 +910,8 @@ function createMatchObject(adapter) {
       this.setDeadline("abandon", null);
       this.setDeadline("game", null);
       this.setMeta({ resultStatus: "completed", resultJson: JSON.stringify(adapter.result(state)) });
-      this.setDeadline("webhook", Date.now());
+      const status = this.reportAs(state);
+      if (status) this.queueReport(status);
       this.setDeadline("expiry", Date.now() + 24 * 60 * 6e4);
       this.armAlarm();
     }
@@ -919,7 +925,7 @@ function createMatchObject(adapter) {
       this.setDeadline("offer", null);
       this.setDeadline("game", null);
       for (const ws of this.openSockets()) this.send(ws, { t: "ended", reason: "abandoned", winner: null });
-      this.setDeadline("webhook", Date.now());
+      this.queueReport("abandoned");
       this.setDeadline("expiry", Date.now() + 24 * 60 * 6e4);
     }
     async fireExpiry() {
@@ -948,16 +954,23 @@ function createMatchObject(adapter) {
       await this.ctx.storage.deleteAlarm();
       this.schema = false;
     }
-    async fireWebhook() {
-      const meta = this.getMeta();
-      if (!meta || !meta.callbackUrl || !meta.callbackToken) {
-        this.setDeadline("webhook", null);
-        return;
-      }
-      const status = this.metaValue("resultStatus") ?? "completed";
+    reportAs(_state) {
+      return "completed";
+    }
+    /**
+     * The result is written down whole, with the names in it, because the room may
+     * open again while it is still being sent. One already on its way goes first,
+     * and a later one gives way to it.
+     */
+    queueReport(status) {
+      if (this.metaValue("report") && this.deadlines().webhook !== null) return;
+      this.setMeta({ report: this.reportBody(status), webhookAttempts: 0 });
+      this.setDeadline("webhook", Date.now());
+    }
+    reportBody(status) {
       const placements = JSON.parse(this.metaValue("resultJson") ?? "[]");
       const seats = this.seats();
-      const body = {
+      return JSON.stringify({
         code: this.ctx.id.name ?? null,
         status,
         seats: placements.map((p) => {
@@ -970,14 +983,22 @@ function createMatchObject(adapter) {
             stats: p.stats
           };
         })
-      };
+      });
+    }
+    async fireWebhook() {
+      const meta = this.getMeta();
+      if (!meta || !meta.callbackUrl || !meta.callbackToken) {
+        this.setDeadline("webhook", null);
+        return;
+      }
+      const body = this.metaValue("report") ?? this.reportBody(this.metaValue("resultStatus") ?? "completed");
       const attempt = Number(this.metaValue("webhookAttempts") ?? "0") + 1;
       let ok = false;
       try {
         const res = await fetch(meta.callbackUrl, {
           method: "POST",
           headers: { authorization: `Bearer ${meta.callbackToken}`, "content-type": "application/json" },
-          body: JSON.stringify(body)
+          body
         });
         ok = res.ok;
       } catch {
